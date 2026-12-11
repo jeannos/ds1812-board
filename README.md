@@ -9,6 +9,10 @@ Debian 13 platform support for the Synology DS1812+, without DSM.
 | `ds1812-flash-kernel` | copies the newest kernel and initrd to the boot flash, keeps the previous one in `/debian/prev`; run by the kernel and initramfs hooks |
 | `ds1812-board` | sends one command to the front-panel microcontroller by hand |
 
+**Only for a DS1812+.** The daemon checks the machine first (DMI product "GRANITE WELL", Atom
+D2700, Synology boot flash) and does not start otherwise; the MAC tool and the kernel hook do
+nothing without the Synology boot flash.
+
 Settings: `/etc/ds1812-board.conf`. State: `/run/ds1812-board/state`. Log: `journalctl -u ds1812-boardd`.
 
 ## Requirements

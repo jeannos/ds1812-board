@@ -1,0 +1,121 @@
+#!/bin/bash
+# ds1812-flash-kernel: copy the newest installed Debian kernel and initrd to the
+# DS1812+ boot flash, where Synology's GRUB 0.97 loads them from.
+#
+#   flash partition 2 (FAT):  /debian/vmlinuz, /debian/initrd.img        = booted by entry DEBIAN
+#                             /debian/prev/vmlinuz, /debian/prev/initrd.img = the version before
+#                             /debian/VERSION, /debian/prev/VERSION
+#
+# Called by /etc/kernel/postinst.d and /etc/initramfs/post-update.d with the kernel
+# version as first argument (ignored: the flash always gets the NEWEST installed kernel
+# that has an initrd). Run by hand: ds1812-flash-kernel [--dry-run]
+#
+# Writes go to temporary names, are compared byte for byte, then renamed. The flash is
+# found by its USB identity (Synology "Diskstation", under 256 MB, 2 partitions) and its
+# content (p1 has EFI/boot/SynoBootLoader.conf): if anything does not match, nothing is
+# written and the hook fails loudly.
+set -eEuo pipefail
+
+DRY=0
+case "${1:-}" in --dry-run) DRY=1 ;; esac
+
+MNT=/run/ds1812-flash
+log() { echo "ds1812-flash-kernel: $*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+
+find_flash() {
+    local d size model
+    for d in /sys/block/sd*; do
+        [ -e "$d/device/model" ] || continue
+        model=$(tr -d ' ' < "$d/device/model")
+        size=$(cat "$d/size")                       # 512-byte sectors
+        [ "$model" = "Diskstation" ] || continue
+        [ "$size" -gt 0 ] && [ "$size" -lt $((256 * 2048)) ] || continue
+        [ -e "$d/${d##*/}1" ] && [ -e "$d/${d##*/}2" ] || continue
+        echo "/dev/${d##*/}"; return 0
+    done
+    return 1
+}
+
+newest_kernel() {
+    local v best=""
+    for v in /boot/vmlinuz-*; do
+        [ -e "$v" ] || continue
+        v=${v#/boot/vmlinuz-}
+        [ -e "/boot/initrd.img-$v" ] || continue
+        best=$(printf '%s\n%s\n' "$best" "$v" | sed '/^$/d' | sort -V | tail -1)
+    done
+    [ -n "$best" ] && echo "$best"
+}
+
+cleanup() { mountpoint -q "$MNT/p1" && umount "$MNT/p1"; mountpoint -q "$MNT/p2" && umount "$MNT/p2"; true; }
+trap cleanup EXIT
+
+dev=$(find_flash) || die "boot flash not found (Synology Diskstation USB device): nothing written"
+ver=$(newest_kernel) || die "no kernel with an initrd in /boot"
+log "flash $dev, newest kernel $ver"
+
+mkdir -p "$MNT/p1" "$MNT/p2"
+mount -o ro "${dev}1" "$MNT/p1"
+[ -f "$MNT/p1/EFI/boot/SynoBootLoader.conf" ] || die "${dev}1 has no EFI/boot/SynoBootLoader.conf: not the boot flash?"
+grep -q '^title DEBIAN$' "$MNT/p1/EFI/boot/SynoBootLoader.conf" || die "boot menu has no DEBIAN entry"
+umount "$MNT/p1"
+
+mount -o "$([ $DRY = 1 ] && echo ro || echo rw)" "${dev}2" "$MNT/p2"
+D=$MNT/p2/debian
+[ -d "$D" ] || die "${dev}2 has no /debian directory"
+
+cur=$(cat "$D/VERSION" 2>/dev/null || echo unknown)
+if [ "$cur" = "$ver" ] \
+   && cmp -s "/boot/vmlinuz-$ver" "$D/vmlinuz" \
+   && cmp -s "/boot/initrd.img-$ver" "$D/initrd.img"; then
+    log "flash already has $ver: nothing to do"
+    exit 0
+fi
+
+need=$(( $(stat -c %s "/boot/vmlinuz-$ver") + $(stat -c %s "/boot/initrd.img-$ver") ))
+free=$(( $(stat -f -c '%a * %S' "$MNT/p2") ))
+# the copy to prev/ replaces the old prev/ files, so count them as free space
+old_prev=$(( $(stat -c %s "$D/prev/vmlinuz" 2>/dev/null || echo 0) + $(stat -c %s "$D/prev/initrd.img" 2>/dev/null || echo 0) ))
+cur_size=$(( $(stat -c %s "$D/vmlinuz" 2>/dev/null || echo 0) + $(stat -c %s "$D/initrd.img" 2>/dev/null || echo 0) ))
+# worst case during the update: new temp files + current copied to prev
+if [ $(( free + old_prev )) -lt $(( need + cur_size + 1048576 )) ]; then
+    die "not enough space on ${dev}2: free $free, need $(( need + cur_size - old_prev ))"
+fi
+
+if [ $DRY = 1 ]; then
+    log "dry run: would move $cur to prev/ and install $ver"
+    exit 0
+fi
+
+# 1. current -> prev (only if it is a different kernel or initrd than the new one)
+if [ -f "$D/vmlinuz" ] && [ -f "$D/initrd.img" ]; then
+    mkdir -p "$D/prev"
+    rm -f "$D/prev/vmlinuz" "$D/prev/initrd.img" "$D/prev/VERSION"
+    cp "$D/vmlinuz" "$D/prev/vmlinuz.tmp"
+    cp "$D/initrd.img" "$D/prev/initrd.img.tmp"
+    sync
+    { cmp -s "$D/vmlinuz" "$D/prev/vmlinuz.tmp" && cmp -s "$D/initrd.img" "$D/prev/initrd.img.tmp"; } \
+        || die "copy of the current kernel to prev/ does not match"
+    mv "$D/prev/vmlinuz.tmp" "$D/prev/vmlinuz"
+    mv "$D/prev/initrd.img.tmp" "$D/prev/initrd.img"
+    echo "$cur" > "$D/prev/VERSION"
+fi
+
+# 2. new kernel to temporary names, verify, then rename into place
+cp "/boot/vmlinuz-$ver" "$D/vmlinuz.tmp"
+cp "/boot/initrd.img-$ver" "$D/initrd.img.tmp"
+sync
+{ cmp -s "/boot/vmlinuz-$ver" "$D/vmlinuz.tmp" && cmp -s "/boot/initrd.img-$ver" "$D/initrd.img.tmp"; } \
+    || die "copy of $ver to the flash does not match: the old kernel is still in place"
+mv "$D/vmlinuz.tmp" "$D/vmlinuz"
+mv "$D/initrd.img.tmp" "$D/initrd.img"
+echo "$ver" > "$D/VERSION"
+sync
+# read back from the device itself, not from the page cache
+umount "$MNT/p2"
+blockdev --flushbufs "${dev}2"
+mount -o ro "${dev}2" "$MNT/p2"
+{ cmp -s "/boot/vmlinuz-$ver" "$D/vmlinuz" && cmp -s "/boot/initrd.img-$ver" "$D/initrd.img"; } \
+    || die "final check failed: check the flash by hand (previous kernel is in /debian/prev)"
+log "installed $ver on the flash (previous: $cur)"

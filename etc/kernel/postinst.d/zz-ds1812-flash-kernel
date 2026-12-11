@@ -1,0 +1,5 @@
+#!/bin/sh
+# After a kernel install (and its initrd, made by the initramfs-tools hook that sorts
+# before this one): put the newest kernel on the DS1812+ boot flash.
+set -e
+exec /usr/sbin/ds1812-flash-kernel

@@ -1,0 +1,4 @@
+#!/bin/sh
+# After any initrd rebuild (update-initramfs -u): refresh the copy on the boot flash.
+set -e
+exec /usr/sbin/ds1812-flash-kernel

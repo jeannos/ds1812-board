@@ -26,6 +26,21 @@ Settings: `/etc/ds1812-board.conf`. State: `/run/ds1812-board/state`. Log: `jour
 
 - Bay LEDs 7 and 8 (SiI3132 bays, driven by other GPIO pins).
 
+## Install
+
+From the signed repository at <https://pkg.lubatti.eu>, on Debian 13 (trixie). Check the key's
+fingerprint on that page before you trust it.
+
+```sh
+curl -fsSL https://pkg.lubatti.eu/key.gpg | sudo tee /usr/share/keyrings/lubatti.gpg >/dev/null
+echo "deb [signed-by=/usr/share/keyrings/lubatti.gpg] https://pkg.lubatti.eu/deb trixie main" \
+  | sudo tee /etc/apt/sources.list.d/lubatti.list
+sudo apt update && sudo apt install ds1812-board
+```
+
+Each release is also on the GitHub release page, with `SHA256SUMS` and its signature
+`SHA256SUMS.asc` (same key).
+
 ## Build
 
 ```sh

@@ -59,6 +59,10 @@ DEFAULTS = {
         "down_step": "5",
         "down_every": "30",
         "interval": "10",
+        # The CPU curve uses the mean of the readings over this many seconds:
+        # coretemp jumps by 2-3 C for a few seconds under load, which would
+        # otherwise spin the fans up for nothing. The cpu_high check stays raw.
+        "cpu_smooth": "30",
     },
     "watch": {
         "tach_interval": "60",
@@ -303,6 +307,8 @@ def main():
         log("min_duty %d outside 10-35, using 10" % min_duty)
         min_duty = 10
     interval = F.getfloat("interval")
+    smooth_n = max(1, int(round(F.getfloat("cpu_smooth") / interval)))
+    cpu_hist = []
     ctl = FanControl(45, F.getint("raise_margin"), F.getfloat("slow_down_after"),
                      F.getint("down_step"), F.getfloat("down_every"))
     tach_interval, tach_sample = W.getfloat("tach_interval"), W.getfloat("tach_sample")
@@ -351,14 +357,17 @@ def main():
             next_temp = now + interval
             ct = cpu_temp()
             dt = disk_temps()
-            want = max(curve(ct, cpu_low, cpu_high, min_duty),
+            if ct is not None:
+                cpu_hist = (cpu_hist + [ct])[-smooth_n:]
+            cs = sum(cpu_hist) / len(cpu_hist) if ct is not None and cpu_hist else None
+            want = max(curve(cs, cpu_low, cpu_high, min_duty),
                        curve(max(dt.values()), disk_low, disk_high, min_duty) if dt else min_duty)
             if fault:
                 want = 99
             old = ctl.level
             new = ctl.step(want, now, urgent=fault or ct is None or ct >= cpu_high)
             if new is not None:
-                log("fans %d -> %d (cpu %s, disks %s)" % (old, new, ct, dt))
+                log("fans %d -> %d (cpu %s, mean %.1f, disks %s)" % (old, new, ct, cs or -1, dt))
                 panel.fan(new)
             write_state({"time": int(time.time()), "level": ctl.level, "cpu": ct,
                          "disks": " ".join("%s:%s" % kv for kv in sorted(dt.items())),

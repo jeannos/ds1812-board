@@ -1,0 +1,33 @@
+# ds1812-board
+
+Debian 13 platform support for the Synology DS1812+, without DSM.
+
+| Program | What it does |
+|---|---|
+| `ds1812-boardd` | daemon: fan level from the CPU and disk temperatures, fan speed watch (both rear fans), status and power LEDs, bay LEDs 1-6, beeper, power button (hold 2 s = clean shutdown) |
+| `ds1812-board-macs` | gives LAN1 and LAN2 the unit's own MAC addresses, read from the `vender` file on the boot flash (systemd `.link` files) |
+| `ds1812-flash-kernel` | copies the newest kernel and initrd to the boot flash, keeps the previous one in `/debian/prev`; run by the kernel and initramfs hooks |
+| `ds1812-board` | sends one command to the front-panel microcontroller by hand |
+
+Settings: `/etc/ds1812-board.conf`. State: `/run/ds1812-board/state`. Log: `journalctl -u ds1812-boardd`.
+
+## Requirements
+
+- A DS1812+ booted by its own flash module, with a `title DEBIAN` entry in
+  `EFI/boot/SynoBootLoader.conf` loading `/debian/vmlinuz` and `/debian/initrd.img`
+  from the second partition.
+- A backup of the whole flash module before anything else.
+
+## Not handled yet
+
+- Bay LEDs 7 and 8 (SiI3132 bays, driven by other GPIO pins).
+
+## Build
+
+```sh
+./build.sh          # writes dist/ds1812-board_<version>_all.deb
+```
+
+## Licence
+
+MIT, see `LICENSE`. Not made or supported by Synology.

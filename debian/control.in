@@ -1,0 +1,18 @@
+Package: ds1812-board
+Version: @VERSION@
+Architecture: all
+Maintainer: Jean Lubatti <jean@lubatti.eu>
+Installed-Size: @SIZE@
+Depends: python3, smartmontools, initramfs-tools, systemd
+Section: admin
+Priority: optional
+Homepage: https://blog.lubatti.eu/
+Description: Debian platform support for the Synology DS1812+
+ Fans, LEDs, beeper and power button of the DS1812+ under Debian, without DSM:
+ a daemon drives the front-panel microcontroller from the CPU and disk
+ temperatures and watches the fans; the network ports get the unit's own MAC
+ addresses from the boot flash; each new kernel and initrd is copied to the boot
+ flash, where the factory boot loader starts them.
+ .
+ Only for the DS1812+ (Atom D2700) booted by its own flash module. Not made or
+ supported by Synology.

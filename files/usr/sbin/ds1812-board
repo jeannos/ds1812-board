@@ -1,0 +1,15 @@
+#!/bin/bash
+# ds1812-board: send one command to the DS1812+ front-panel microcontroller by hand.
+# ds1812-boardd normally drives it; a fan level set here lasts until the daemon
+# changes it (stop the daemon first to keep it).
+set -eEuo pipefail
+TTY=/dev/ttyS1
+send() { printf '%s' "$1" > "$TTY"; sleep 0.2; }
+stty -F "$TTY" 9600 cs8 -cstopb -parenb clocal -crtscts raw -echo
+case "${1:-}" in
+  fan)  [[ "${2:-}" =~ ^[0-9]{1,2}$ ]] || { echo "fan level: 0-99" >&2; exit 2; }
+        send "-V$(printf '%02d' "$((10#$2))")" ;;
+  beep) send 2 ;;
+  raw)  send "${2:?bytes}" ;;
+  *) echo "usage: $0 fan <0-99> | beep | raw <bytes>" >&2; exit 2 ;;
+esac

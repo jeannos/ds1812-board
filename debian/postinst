@@ -1,0 +1,16 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ]; then
+    modprobe drivetemp 2>/dev/null || true
+    # The unit's own MACs from the boot flash (rebuilds the initrd if they change).
+    ds1812-board-macs || echo "ds1812-board: MAC setup skipped (see above)" >&2
+    # Put the newest kernel on the boot flash now.
+    ds1812-flash-kernel || echo "ds1812-board: kernel not copied to the flash (see above)" >&2
+    deb-systemd-helper unmask ds1812-boardd.service >/dev/null || true
+    deb-systemd-helper enable ds1812-boardd.service >/dev/null || true
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        deb-systemd-invoke restart ds1812-boardd.service >/dev/null || true
+    fi
+fi
+exit 0

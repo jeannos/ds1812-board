@@ -1,0 +1,15 @@
+#!/bin/sh
+set -e
+# The boot flash and the .link files are left as they are: the box must keep booting
+# and keep its MAC addresses after the package is removed.
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+fi
+if [ "$1" = remove ] && command -v deb-systemd-helper >/dev/null; then
+    deb-systemd-helper mask ds1812-boardd.service >/dev/null || true
+fi
+if [ "$1" = purge ] && command -v deb-systemd-helper >/dev/null; then
+    deb-systemd-helper purge ds1812-boardd.service >/dev/null || true
+    deb-systemd-helper unmask ds1812-boardd.service >/dev/null || true
+fi
+exit 0

@@ -1,0 +1,4 @@
+/etc/ds1812-board.conf
+/etc/initramfs/post-update.d/ds1812-flash-kernel
+/etc/kernel/postinst.d/zz-ds1812-flash-kernel
+/etc/modules-load.d/ds1812-board.conf

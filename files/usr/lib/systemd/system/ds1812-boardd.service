@@ -1,6 +1,6 @@
 [Unit]
 Description=DS1812+ platform daemon: fans, LEDs, beeper, power button
-Documentation=file:///usr/share/doc/ds1812-board/README
+Documentation=file:///usr/share/doc/ds1812-board/README.md
 After=systemd-modules-load.service
 
 [Service]

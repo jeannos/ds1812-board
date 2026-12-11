@@ -1,0 +1,7 @@
+ds1812-board (0.1.0-1~debian13) trixie; urgency=medium
+
+  * First version: ds1812-boardd (fans, LEDs, beeper, power button,
+    bay LEDs 1-6), ds1812-board-macs, ds1812-flash-kernel and its
+    kernel and initramfs hooks.
+
+ -- Jean Lubatti <jean@lubatti.eu>  Fri, 11 Dec 2026 04:30:00 +0100

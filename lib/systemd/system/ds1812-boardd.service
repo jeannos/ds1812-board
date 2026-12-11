@@ -1,0 +1,15 @@
+[Unit]
+Description=DS1812+ platform daemon: fans, LEDs, beeper, power button
+Documentation=file:///usr/share/doc/ds1812-board/README
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/ds1812-boardd
+Restart=on-failure
+RestartSec=5
+# If the daemon dies for good, leave the fans fast rather than slow.
+ExecStopPost=/bin/sh -c 'if [ "$SERVICE_RESULT" != success ]; then printf -- -V99 > /dev/ttyS1; fi'
+
+[Install]
+WantedBy=multi-user.target

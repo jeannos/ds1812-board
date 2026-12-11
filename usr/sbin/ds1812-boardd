@@ -1,0 +1,282 @@
+#!/usr/bin/python3
+"""ds1812-boardd: DS1812+ platform daemon.
+
+Drives the front-panel microcontroller on /dev/ttyS1 (fans, LEDs, beeper, power
+button) from the CPU and disk temperatures, and watches the rear fans' tach
+signals on the ICH10 GPIO pins.
+
+Hardware facts (found on the box, see the project notes):
+  ttyS1, 9600 8N1 raw. Commands: "-VNN" fan duty NN %, "2"/"3" short/long beep,
+  "4"/"5"/"6" power LED on/blink/off, "7" status LED off, "8"/"9" green on/blink,
+  ":"/";" amber on/blink. The microcontroller sends "0" after a ~2 s press of the
+  power button (a short press sends nothing).
+  Fan duty levels used by DSM: 15 20 25 35 45 55 65 99. After a stop ("-V00"), any
+  level <= 35 runs the fans at full speed until a level >= 45 is sent.
+  Rear fan tach: GPIO36 and GPIO37 (GPIOBASE 0x500, GP_LVL2 = 0x538, bits 4/5),
+  2 pulses per revolution.
+"""
+import configparser
+import glob
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+
+TTY = "/dev/ttyS1"
+CONF = "/etc/ds1812-board.conf"
+STATE = "/run/ds1812-board/state"
+LEVELS = [15, 20, 25, 35, 45, 55, 65, 99]
+GP_LVL2 = 0x538
+FAN_BITS = {"fan1": 4, "fan2": 5}
+
+DEFAULTS = {
+    "fans": {
+        # CPU curve: at or below cpu_low the fans run at the lowest level, at or
+        # above cpu_high at full speed, linear in between.
+        "cpu_low": "60", "cpu_high": "85",
+        # Disk curve (hottest disk), same idea.
+        "disk_low": "38", "disk_high": "50",
+        # Lowest level used: 15, 20, 25 or 35.
+        "min_level": "15",
+        # A lower level is applied only after the temperatures have asked for it
+        # for this many seconds (higher levels apply at once).
+        "slow_down_after": "120",
+        "interval": "10",
+    },
+    "watch": {
+        "tach_interval": "60",
+        "tach_sample": "1.0",
+        "stalled_rpm": "200",
+    },
+}
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+class Panel:
+    def __init__(self):
+        self.fd = os.open(TTY, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        a = termios.tcgetattr(self.fd)
+        a[0] = 0                                     # iflag: raw
+        a[1] = 0                                     # oflag
+        a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+        a[3] = 0                                     # lflag
+        a[4] = a[5] = termios.B9600
+        termios.tcsetattr(self.fd, termios.TCSANOW, a)
+        termios.tcflush(self.fd, termios.TCIFLUSH)
+
+    def send(self, cmd):
+        os.write(self.fd, cmd.encode())
+        termios.tcdrain(self.fd)
+        time.sleep(0.2)
+
+    def fan(self, level):
+        self.send("-V%02d" % level)
+
+    def read(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], max(0.0, timeout))
+        if not r:
+            return b""
+        try:
+            return os.read(self.fd, 64)
+        except BlockingIOError:
+            return b""
+
+
+def read_temp(path):
+    try:
+        with open(path) as f:
+            return int(f.read()) / 1000.0
+    except (OSError, ValueError):
+        return None
+
+
+def hwmon(name):
+    out = []
+    for d in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            with open(d + "/name") as f:
+                if f.read().strip() == name:
+                    out.append(d)
+        except OSError:
+            pass
+    return out
+
+
+def cpu_temp():
+    vals = [read_temp(p) for d in hwmon("coretemp") for p in glob.glob(d + "/temp*_input")]
+    vals = [v for v in vals if v is not None]
+    return max(vals) if vals else None
+
+
+def disk_temps():
+    out = {}
+    for d in hwmon("drivetemp"):
+        t = read_temp(d + "/temp1_input")
+        if t is None:
+            continue
+        dev = os.path.basename(os.path.realpath(d + "/device"))
+        blk = glob.glob(d + "/device/block/*")
+        out[os.path.basename(blk[0]) if blk else dev] = t
+    return out
+
+
+def curve(t, low, high, min_level):
+    if t is None:
+        return 99                                    # no reading: be safe
+    if t <= low:
+        frac = 0.0
+    elif t >= high:
+        frac = 1.0
+    else:
+        frac = (t - low) / (high - low)
+    want = min_level + frac * (99 - min_level)
+    for lv in LEVELS:                                # round UP to a real level
+        if lv >= want and lv >= min_level:
+            return lv
+    return 99
+
+
+def fan_rpm(sample):
+    """Count rising edges of both tach signals for `sample` seconds (read-only)."""
+    fd = os.open("/dev/port", os.O_RDONLY)
+    try:
+        st = {k: [None, 0.0, 0] for k in FAN_BITS}  # level, since, rising edges
+        t0 = time.monotonic()
+        while True:
+            t = time.monotonic()
+            if t - t0 >= sample:
+                break
+            os.lseek(fd, GP_LVL2, 0)
+            v = struct.unpack("<I", os.read(fd, 4))[0]
+            for k, b in FAN_BITS.items():
+                lvl = (v >> b) & 1
+                s = st[k]
+                if s[0] is None:
+                    s[0], s[1] = lvl, t
+                elif lvl != s[0] and (t - s[1]) >= 0.003:   # ignore glitches < 3 ms
+                    if lvl == 1:
+                        s[2] += 1
+                    s[0], s[1] = lvl, t
+        return {k: int(st[k][2] / 2 / sample * 60) for k in FAN_BITS}
+    finally:
+        os.close(fd)
+
+
+def write_state(d):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        for k, v in d.items():
+            f.write("%s=%s\n" % (k, v))
+    os.replace(tmp, STATE)
+
+
+def main():
+    cfg = configparser.ConfigParser()
+    cfg.read_dict(DEFAULTS)
+    cfg.read(CONF)
+    F, W = cfg["fans"], cfg["watch"]
+    cpu_low, cpu_high = F.getfloat("cpu_low"), F.getfloat("cpu_high")
+    disk_low, disk_high = F.getfloat("disk_low"), F.getfloat("disk_high")
+    min_level = F.getint("min_level")
+    if min_level not in (15, 20, 25, 35):
+        log("min_level %d not allowed, using 15" % min_level)
+        min_level = 15
+    slow_after, interval = F.getfloat("slow_down_after"), F.getfloat("interval")
+    tach_interval, tach_sample = W.getfloat("tach_interval"), W.getfloat("tach_sample")
+    stalled = W.getint("stalled_rpm")
+
+    panel = Panel()
+    stop = {"now": False}
+
+    def on_term(signum, frame):
+        stop["now"] = True
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+
+    # The fans may have been stopped before (quirk: <= 35 stays at full speed after
+    # a stop until a level >= 45 is sent), so start from 45.
+    panel.fan(45)
+    level = 45
+    panel.send("4")                                  # power LED on
+    panel.send("8")                                  # status green
+    panel.send("2")                                  # short beep: ready
+    log("started: cpu %s-%s C, disk %s-%s C, min level %d"
+        % (cpu_low, cpu_high, disk_low, disk_high, min_level))
+
+    lower_since = None
+    next_tach = time.monotonic() + 15                # let the fans settle first
+    stalls = 0
+    fault = False
+    rpm = {}
+    next_temp = 0.0
+
+    while not stop["now"]:
+        now = time.monotonic()
+        if now >= next_temp:
+            next_temp = now + interval
+            ct = cpu_temp()
+            dt = disk_temps()
+            want = max(curve(ct, cpu_low, cpu_high, min_level),
+                       curve(max(dt.values()), disk_low, disk_high, min_level) if dt else min_level)
+            if fault:
+                want = 99
+            if want > level:
+                log("fans %d -> %d (cpu %s, disks %s)" % (level, want, ct, dt))
+                panel.fan(want)
+                level, lower_since = want, None
+            elif want < level:
+                if lower_since is None:
+                    lower_since = now
+                elif now - lower_since >= slow_after:
+                    log("fans %d -> %d (cpu %s, disks %s)" % (level, want, ct, dt))
+                    panel.fan(want)
+                    level, lower_since = want, None
+            else:
+                lower_since = None
+            write_state({"time": int(time.time()), "level": level, "cpu": ct,
+                         "disks": " ".join("%s:%s" % kv for kv in sorted(dt.items())),
+                         "rpm": " ".join("%s:%s" % kv for kv in sorted(rpm.items())),
+                         "fault": int(fault)})
+
+        if now >= next_tach:
+            next_tach = now + tach_interval
+            rpm = fan_rpm(tach_sample)
+            slow = [k for k, v in rpm.items() if v < stalled]
+            if slow:
+                stalls += 1
+                if stalls >= 2 and not fault:
+                    fault = True
+                    log("FAN FAULT: %s below %d rpm (%s): fans to full, status amber"
+                        % (",".join(slow), stalled, rpm))
+                    panel.fan(99)
+                    level = 99
+                    panel.send(";")                  # status amber blinking
+                    panel.send("3")                  # long beep
+            else:
+                stalls = 0
+                if fault:
+                    fault = False
+                    log("fans back to normal (%s)" % rpm)
+                    panel.send("8")
+
+        data = panel.read(min(next_temp, next_tach) - time.monotonic())
+        if b"0" in data:
+            log("power button held: shutting down")
+            panel.send("2")
+            subprocess.run(["systemctl", "poweroff"], check=False)
+
+    panel.send("5")                                  # power LED blinking
+    panel.send("7")                                  # status off
+    log("stopped")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

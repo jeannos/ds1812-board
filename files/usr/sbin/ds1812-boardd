@@ -10,8 +10,9 @@ Hardware facts (found on the box, see the project notes):
   "4"/"5"/"6" power LED on/blink/off, "7" status LED off, "8"/"9" green on/blink,
   ":"/";" amber on/blink. The microcontroller sends "0" after a ~2 s press of the
   power button (a short press sends nothing).
-  Fan duty levels used by DSM: 15 20 25 35 45 55 65 99. After a stop ("-V00"), any
-  level <= 35 runs the fans at full speed until a level >= 45 is sent.
+  Any fan duty 1-99 is accepted (DSM only uses 15 20 25 35 45 55 65 99); the fans
+  stop below about 5 %. After a stop, a fan may run at full speed for any level up to
+  35-40 % until a level >= 45 is sent: never stop them, start at 45.
   Rear fan tach: GPIO36 and GPIO37 (GPIOBASE 0x500, GP_LVL2 = 0x538, bits 4/5),
   2 pulses per revolution.
   Bay LEDs 1-6: AHCI enclosure messages (/sys/class/scsi_host/hostN/em_message,
@@ -33,7 +34,6 @@ import time
 TTY = "/dev/ttyS1"
 CONF = "/etc/ds1812-board.conf"
 STATE = "/run/ds1812-board/state"
-LEVELS = [15, 20, 25, 35, 45, 55, 65, 99]
 GP_LVL2 = 0x538
 FAN_BITS = {"fan1": 4, "fan2": 5}
 GPIOBASE = 0x500
@@ -47,11 +47,16 @@ DEFAULTS = {
         "cpu_low": "60", "cpu_high": "85",
         # Disk curve (hottest disk), same idea.
         "disk_low": "38", "disk_high": "50",
-        # Lowest level used: 15, 20, 25 or 35.
-        "min_level": "15",
-        # A lower level is applied only after the temperatures have asked for it
-        # for this many seconds (higher levels apply at once).
+        # Lowest duty (%), 10 to 35. The fans never stop.
+        "min_duty": "10",
+        # Raise at once when the curves ask for at least this many points more
+        # (or for any increase once the CPU is at cpu_high).
+        "raise_margin": "3",
+        # Lower only after the curves have asked for less during slow_down_after
+        # seconds, then by at most down_step points every down_every seconds.
         "slow_down_after": "120",
+        "down_step": "5",
+        "down_every": "30",
         "interval": "10",
     },
     "watch": {
@@ -142,7 +147,8 @@ def disk_temps():
     return out
 
 
-def curve(t, low, high, min_level):
+def curve(t, low, high, min_duty):
+    """Duty wanted for temperature t: min_duty at or below low, 99 at or above high."""
     if t is None:
         return 99                                    # no reading: be safe
     if t <= low:
@@ -151,11 +157,35 @@ def curve(t, low, high, min_level):
         frac = 1.0
     else:
         frac = (t - low) / (high - low)
-    want = min_level + frac * (99 - min_level)
-    for lv in LEVELS:                                # round UP to a real level
-        if lv >= want and lv >= min_level:
-            return lv
-    return 99
+    return min(99, int(-(-(min_duty + frac * (99 - min_duty)) // 1)))   # round up
+
+
+class FanControl:
+    """Turns the wanted duty into the duty to send: up at once, down slowly and in steps."""
+
+    def __init__(self, level, raise_margin, slow_after, down_step, down_every):
+        self.level = level
+        self.raise_margin, self.slow_after = raise_margin, slow_after
+        self.down_step, self.down_every = down_step, down_every
+        self.lower_since = None
+        self.last_down = 0.0
+
+    def step(self, want, now, urgent=False):
+        """Returns the new duty, or None when nothing is to be sent."""
+        if want > self.level and (want - self.level >= self.raise_margin or urgent):
+            self.level, self.lower_since = want, None
+            return want
+        if want < self.level:
+            if self.lower_since is None:
+                self.lower_since = now
+            elif (now - self.lower_since >= self.slow_after
+                  and now - self.last_down >= self.down_every):
+                self.level = max(want, self.level - self.down_step)
+                self.last_down = now
+                return self.level
+            return None
+        self.lower_since = None
+        return None
 
 
 def fan_rpm(sample):
@@ -267,11 +297,13 @@ def main():
     F, W = cfg["fans"], cfg["watch"]
     cpu_low, cpu_high = F.getfloat("cpu_low"), F.getfloat("cpu_high")
     disk_low, disk_high = F.getfloat("disk_low"), F.getfloat("disk_high")
-    min_level = F.getint("min_level")
-    if min_level not in (15, 20, 25, 35):
-        log("min_level %d not allowed, using 15" % min_level)
-        min_level = 15
-    slow_after, interval = F.getfloat("slow_down_after"), F.getfloat("interval")
+    min_duty = F.getint("min_duty")
+    if not 10 <= min_duty <= 35:
+        log("min_duty %d outside 10-35, using 10" % min_duty)
+        min_duty = 10
+    interval = F.getfloat("interval")
+    ctl = FanControl(45, F.getint("raise_margin"), F.getfloat("slow_down_after"),
+                     F.getint("down_step"), F.getfloat("down_every"))
     tach_interval, tach_sample = W.getfloat("tach_interval"), W.getfloat("tach_sample")
     stalled = W.getint("stalled_rpm")
     smart_interval = W.getfloat("smart_interval")
@@ -292,7 +324,6 @@ def main():
     # The fans may have been stopped before (quirk: <= 35 stays at full speed after
     # a stop until a level >= 45 is sent), so start from 45.
     panel.fan(45)
-    level = 45
     panel.send("4")                                  # power LED on
     panel.send("8")                                  # status green
     panel.send("2")                                  # short beep: ready
@@ -304,10 +335,9 @@ def main():
     bay_led = {}                                     # bay -> last value written
     smart_bad = {}                                   # disk -> failing?
     next_smart = 0.0
-    log("started: cpu %s-%s C, disk %s-%s C, min level %d"
-        % (cpu_low, cpu_high, disk_low, disk_high, min_level))
+    log("started: cpu %s-%s C, disk %s-%s C, min duty %d"
+        % (cpu_low, cpu_high, disk_low, disk_high, min_duty))
 
-    lower_since = None
     next_tach = time.monotonic() + 15                # let the fans settle first
     stalls = 0
     fault = False
@@ -320,24 +350,16 @@ def main():
             next_temp = now + interval
             ct = cpu_temp()
             dt = disk_temps()
-            want = max(curve(ct, cpu_low, cpu_high, min_level),
-                       curve(max(dt.values()), disk_low, disk_high, min_level) if dt else min_level)
+            want = max(curve(ct, cpu_low, cpu_high, min_duty),
+                       curve(max(dt.values()), disk_low, disk_high, min_duty) if dt else min_duty)
             if fault:
                 want = 99
-            if want > level:
-                log("fans %d -> %d (cpu %s, disks %s)" % (level, want, ct, dt))
-                panel.fan(want)
-                level, lower_since = want, None
-            elif want < level:
-                if lower_since is None:
-                    lower_since = now
-                elif now - lower_since >= slow_after:
-                    log("fans %d -> %d (cpu %s, disks %s)" % (level, want, ct, dt))
-                    panel.fan(want)
-                    level, lower_since = want, None
-            else:
-                lower_since = None
-            write_state({"time": int(time.time()), "level": level, "cpu": ct,
+            old = ctl.level
+            new = ctl.step(want, now, urgent=fault or ct is None or ct >= cpu_high)
+            if new is not None:
+                log("fans %d -> %d (cpu %s, disks %s)" % (old, new, ct, dt))
+                panel.fan(new)
+            write_state({"time": int(time.time()), "level": ctl.level, "cpu": ct,
                          "disks": " ".join("%s:%s" % kv for kv in sorted(dt.items())),
                          "rpm": " ".join("%s:%s" % kv for kv in sorted(rpm.items())),
                          "fault": int(fault)})
@@ -382,7 +404,7 @@ def main():
                     log("FAN FAULT: %s below %d rpm (%s): fans to full, status amber"
                         % (",".join(slow), stalled, rpm))
                     panel.fan(99)
-                    level = 99
+                    ctl.level, ctl.lower_since = 99, None
                     panel.send(";")                  # status amber blinking
                     panel.send("3")                  # long beep
             else:

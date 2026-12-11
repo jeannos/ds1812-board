@@ -1,0 +1,125 @@
+#!/usr/bin/python3
+"""ds1812-board-macs: name the DS1812+ LAN ports and give them this unit's own MAC
+addresses, read from the `vender` file on the boot flash (partition 2).
+
+The two 82574L chips carry the same generic MAC in their EEPROM; DSM sets the
+real ones from `vender` at boot. This tool writes systemd .link files that do
+the same under Debian:
+
+  /etc/systemd/network/10-lan1.link   PCI 01:00.0 -> lan1, vender record 0
+  /etc/systemd/network/10-lan2.link   PCI 02:00.0 -> lan2, vender record 1
+
+vender format (64 KiB): at offset 0, up to 4 records of a 6-byte MAC followed by
+one checksum byte (sum of the 6 bytes, modulo 256); empty records are zeros.
+
+Usage: ds1812-board-macs [--check]
+  default  write the .link files if they differ, then rebuild the initrd
+           (the initrd carries the .link files)
+  --check  only report; exit 1 if the files differ from vender
+"""
+import glob
+import os
+import subprocess
+import sys
+import tempfile
+
+PORTS = [("lan1", "pci-0000:01:00.0", "LAN1 (82574L at 01:00.0)"),
+         ("lan2", "pci-0000:02:00.0", "LAN2 (82574L at 02:00.0)")]
+LINK_DIR = "/etc/systemd/network"
+
+
+def log(msg):
+    print("ds1812-board-macs: " + msg, file=sys.stderr)
+
+
+def find_flash():
+    for d in sorted(glob.glob("/sys/block/sd*")):
+        try:
+            model = open(d + "/device/model").read().strip()
+            size = int(open(d + "/size").read())
+        except (OSError, ValueError):
+            continue
+        name = os.path.basename(d)
+        if model == "Diskstation" and 0 < size < 256 * 2048 and os.path.exists("%s/%s2" % (d, name)):
+            return "/dev/%s" % name
+    return None
+
+
+def read_vender(dev):
+    with tempfile.TemporaryDirectory(prefix="ds1812-macs.") as mnt:
+        subprocess.run(["mount", "-o", "ro", dev + "2", mnt], check=True)
+        try:
+            with open(os.path.join(mnt, "vender"), "rb") as f:
+                return f.read(64)
+        finally:
+            subprocess.run(["umount", mnt], check=True)
+
+
+def macs_from(v):
+    out = []
+    for i in range(4):
+        rec = v[i * 7:i * 7 + 7]
+        if len(rec) < 7 or not any(rec):
+            out.append(None)
+            continue
+        mac, ck = rec[:6], rec[6]
+        if sum(mac) & 0xff != ck:
+            raise ValueError("vender record %d: bad checksum" % i)
+        if mac[0] & 1:
+            raise ValueError("vender record %d: multicast address" % i)
+        out.append(":".join("%02x" % b for b in mac))
+    return out
+
+
+def link_text(name, path, comment, mac):
+    return ("# %s: written by ds1812-board-macs from the boot flash's vender file.\n"
+            "[Match]\nPath=%s\n[Link]\nName=%s\nMACAddressPolicy=none\nMACAddress=%s\n"
+            % (comment, path, name, mac))
+
+
+def main():
+    check = "--check" in sys.argv[1:]
+    dev = find_flash()
+    if not dev:
+        log("boot flash not found: nothing changed")
+        return 2
+    try:
+        macs = macs_from(read_vender(dev))
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        log("cannot read vender: %s: nothing changed" % e)
+        return 2
+    changed = []
+    for i, (name, path, comment) in enumerate(PORTS):
+        if not macs[i]:
+            log("vender has no MAC for %s: left as it is" % name)
+            continue
+        want = link_text(name, path, comment, macs[i])
+        fn = os.path.join(LINK_DIR, "10-%s.link" % name)
+        try:
+            have = open(fn).read()
+        except OSError:
+            have = None
+        if have == want:
+            continue
+        changed.append(name)
+        if check:
+            log("%s: %s differs from vender (%s)" % (name, fn, macs[i]))
+            continue
+        os.makedirs(LINK_DIR, exist_ok=True)
+        tmp = fn + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(want)
+        os.replace(tmp, fn)
+        log("%s: wrote %s (%s)" % (name, fn, macs[i]))
+    if not changed:
+        log("link files match vender")
+        return 0
+    if check:
+        return 1
+    subprocess.run(["update-initramfs", "-u"], check=True)
+    log("takes effect at the next boot")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

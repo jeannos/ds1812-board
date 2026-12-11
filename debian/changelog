@@ -1,3 +1,11 @@
+ds1812-board (0.2.2-1~debian13) trixie; urgency=medium
+
+  * ds1812-boardd: refuse to start unless the machine looks like a DS1812+
+    (DMI product GRANITE WELL, Atom D2700, Synology boot flash); [board]
+    force = yes overrides. The package is about to be served publicly.
+
+ -- Jean Lubatti <jean@lubatti.eu>  Fri, 11 Dec 2026 16:00:00 +0100
+
 ds1812-board (0.2.1-1~debian13) trixie; urgency=medium
 
   * ds1812-boardd: the CPU curve uses the mean of the last 60 s of readings;

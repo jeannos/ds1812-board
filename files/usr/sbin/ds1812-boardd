@@ -64,6 +64,12 @@ DEFAULTS = {
         # otherwise spin the fans up for nothing. The cpu_high check stays raw.
         "cpu_smooth": "60",
     },
+    "board": {
+        # The daemon refuses to start unless the machine looks like a DS1812+: DMI product
+        # "GRANITE WELL", an Atom D2700 and the Synology boot flash. "yes" skips the check
+        # (other models of the same family, at your own risk).
+        "force": "no",
+    },
     "watch": {
         "tach_interval": "60",
         "tach_sample": "1.0",
@@ -286,6 +292,32 @@ def smart_failed(disk):
     return bool(r.returncode & 0x08)
 
 
+def board_check():
+    """Reasons why this machine does not look like a DS1812+ (empty list: it does)."""
+    why = []
+    try:
+        product = open("/sys/class/dmi/id/product_name").read().strip()
+    except OSError:
+        product = ""
+    if product != "GRANITE WELL":
+        why.append("DMI product is %r, not 'GRANITE WELL'" % product)
+    try:
+        cpu = next((l for l in open("/proc/cpuinfo") if l.startswith("model name")), "")
+    except OSError:
+        cpu = ""
+    if "D2700" not in cpu:
+        why.append("CPU is not an Atom D2700")
+    flash = False
+    for d in glob.glob("/sys/block/sd*/device/model"):
+        try:
+            flash = flash or open(d).read().strip() == "Diskstation"
+        except OSError:
+            pass
+    if not flash:
+        why.append("no Synology boot flash (USB model 'Diskstation')")
+    return why
+
+
 def write_state(d):
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
     tmp = STATE + ".tmp"
@@ -314,6 +346,14 @@ def main():
     tach_interval, tach_sample = W.getfloat("tach_interval"), W.getfloat("tach_sample")
     stalled = W.getint("stalled_rpm")
     smart_interval = W.getfloat("smart_interval")
+
+    why = board_check()
+    if why and not cfg["board"].getboolean("force"):
+        log("not starting: this machine does not look like a DS1812+ (%s). "
+            "Set force = yes in [board] of %s to override." % ("; ".join(why), CONF))
+        return 0
+    if why:
+        log("board check failed but forced: %s" % "; ".join(why))
 
     panel = Panel()
     stop = {"now": False}

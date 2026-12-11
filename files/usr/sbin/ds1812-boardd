@@ -62,7 +62,7 @@ DEFAULTS = {
         # The CPU curve uses the mean of the readings over this many seconds:
         # coretemp jumps by 2-3 C for a few seconds under load, which would
         # otherwise spin the fans up for nothing. The cpu_high check stays raw.
-        "cpu_smooth": "30",
+        "cpu_smooth": "60",
     },
     "watch": {
         "tach_interval": "60",

@@ -79,9 +79,15 @@ class Panel:
     def fan(self, level):
         self.send("-V%02d" % level)
 
-    def read(self, timeout):
-        r, _, _ = select.select([self.fd], [], [], max(0.0, timeout))
-        if not r:
+    def read(self, timeout, wake_fd):
+        """Wait for panel bytes; returns early when a signal writes to wake_fd."""
+        r, _, _ = select.select([self.fd, wake_fd], [], [], max(0.0, timeout))
+        if wake_fd in r:
+            try:
+                os.read(wake_fd, 64)
+            except BlockingIOError:
+                pass
+        if self.fd not in r:
             return b""
         try:
             return os.read(self.fd, 64)
@@ -200,6 +206,11 @@ def main():
         stop["now"] = True
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
+    # select() restarts after a signal (PEP 475): a wake-up pipe makes it return.
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    signal.set_wakeup_fd(wake_w)
 
     # The fans may have been stopped before (quirk: <= 35 stays at full speed after
     # a stop until a level >= 45 is sent), so start from 45.
@@ -267,7 +278,7 @@ def main():
                     log("fans back to normal (%s)" % rpm)
                     panel.send("8")
 
-        data = panel.read(min(next_temp, next_tach) - time.monotonic())
+        data = panel.read(min(next_temp, next_tach) - time.monotonic(), wake_r)
         if b"0" in data:
             log("power button held: shutting down")
             panel.send("2")

@@ -1,3 +1,11 @@
+ds1812-board (0.2.0-1~debian13) trixie; urgency=medium
+
+  * ds1812-boardd: continuous fan duty from 10 % (the microcontroller accepts
+    any duty), CPU curve 65-75 C and disk curve 40-50 C from measurements,
+    raise at once, lower by steps of 5 points.
+
+ -- Jean Lubatti <jean@lubatti.eu>  Fri, 11 Dec 2026 11:00:00 +0100
+
 ds1812-board (0.1.0-1~debian13) trixie; urgency=medium
 
   * First version: ds1812-boardd (fans, LEDs, beeper, power button,

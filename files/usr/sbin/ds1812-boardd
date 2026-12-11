@@ -42,11 +42,12 @@ LED_OFF, LED_GREEN, LED_ORANGE = 0, 0x80000, 0x400000
 
 DEFAULTS = {
     "fans": {
-        # CPU curve: at or below cpu_low the fans run at the lowest level, at or
-        # above cpu_high at full speed, linear in between.
-        "cpu_low": "60", "cpu_high": "85",
+        # CPU curve: at or below cpu_low the fans run at min_duty, at or above
+        # cpu_high at full speed, linear in between. Measured 2026-12-11 (case closed,
+        # one disk): 4 threads at 100 % settle at 64-65 C with the fans at 10 %.
+        "cpu_low": "65", "cpu_high": "75",
         # Disk curve (hottest disk), same idea.
-        "disk_low": "38", "disk_high": "50",
+        "disk_low": "40", "disk_high": "50",
         # Lowest duty (%), 10 to 35. The fans never stop.
         "min_duty": "10",
         # Raise at once when the curves ask for at least this many points more

@@ -52,7 +52,7 @@ DEFAULTS = {
         "min_duty": "10",
         # Raise at once when the curves ask for at least this many points more
         # (or for any increase once the CPU is at cpu_high).
-        "raise_margin": "3",
+        "raise_margin": "5",
         # Lower only after the curves have asked for less during slow_down_after
         # seconds, then by at most down_step points every down_every seconds.
         "slow_down_after": "120",

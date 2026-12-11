@@ -1,7 +1,8 @@
 ds1812-board (0.2.1-1~debian13) trixie; urgency=medium
 
   * ds1812-boardd: the CPU curve uses the mean of the last 60 s of readings;
-    single coretemp spikes no longer spin the fans up (seen in validation).
+    single coretemp spikes no longer spin the fans up (seen in validation);
+    raise margin 5 points.
 
  -- Jean Lubatti <jean@lubatti.eu>  Fri, 11 Dec 2026 13:00:00 +0100
 

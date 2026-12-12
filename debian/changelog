@@ -1,3 +1,12 @@
+ds1812-board (0.4.1-1~debian13) trixie; urgency=medium
+
+  * ds1812-boardd: at boot, wait up to 60 s for the Synology USB flash
+    before refusing to start. It can show up after the daemon starts (seen
+    once, 0.3 s late: the daemon refused and nothing drove the fans). Only
+    when the board and the CPU match; otherwise it still refuses at once.
+
+ -- Jean Lubatti <jean@lubatti.eu>  Sat, 12 Dec 2026 17:30:00 +0100
+
 ds1812-board (0.4.0-1~debian13) trixie; urgency=medium
 
   * ds1812-boardd: metrics for the node exporter's textfile collector (fan

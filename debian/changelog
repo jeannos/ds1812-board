@@ -1,3 +1,12 @@
+ds1812-board (0.4.0-1~debian13) trixie; urgency=medium
+
+  * ds1812-boardd: metrics for the node exporter's textfile collector (fan
+    level and speeds, fan fault, CPU mean, bay LEDs, disk temperature per
+    bay), written only when its directory exists, removed when the daemon
+    stops. Suggests: prometheus-node-exporter.
+
+ -- Jean Lubatti <jean@lubatti.eu>  Sat, 12 Dec 2026 16:00:00 +0100
+
 ds1812-board (0.3.0-1~debian13) trixie; urgency=medium
 
   * ds1812-boardd: drive the LEDs of bays 7 and 8 (SiI3132 ports, GPIO47/45

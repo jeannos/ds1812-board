@@ -21,6 +21,10 @@ Hardware facts (found on the box, see the project notes):
   SiI3132 at 0000:03:00.0 (the other SiI3132, 0000:04:00.0, is the eSATA port); their
   LEDs are GPIO outputs, 1 = lit: bay 7 green GPIO47, amber GPIO45; bay 8 green
   GPIO29, amber GPIO46 (checked on the box 2026-12-12).
+
+Metrics: when the node exporter's textfile directory exists, the fan level and speeds,
+the fan fault flag, the CPU mean, the bay LEDs and the disk temperatures per bay are
+written to ds1812-board.prom there (removed when the daemon stops).
 """
 import configparser
 import glob
@@ -36,6 +40,8 @@ import time
 TTY = "/dev/ttyS1"
 CONF = "/etc/ds1812-board.conf"
 STATE = "/run/ds1812-board/state"
+# node exporter textfile collector: metrics are written there only if the directory exists
+METRICS = "/var/lib/prometheus/node-exporter/ds1812-board.prom"
 GP_LVL2 = 0x538
 FAN_BITS = {"fan1": 4, "fan2": 5}
 GPIOBASE = 0x500
@@ -355,6 +361,43 @@ def write_state(d):
     os.replace(tmp, STATE)
 
 
+def write_metrics(level, cpu_mean, rpm, fault, bays, bay_led, temps):
+    """Prometheus text format for the node exporter's textfile collector; does nothing
+    when its directory does not exist (no node exporter installed)."""
+    if not os.path.isdir(os.path.dirname(METRICS)):
+        return
+    led = {LED_OFF: 0, LED_GREEN: 1, LED_ORANGE: 2}
+    out = ["# HELP ds1812_board_fan_duty_percent Fan level sent to the microcontroller.",
+           "# TYPE ds1812_board_fan_duty_percent gauge",
+           "ds1812_board_fan_duty_percent %d" % level,
+           "# HELP ds1812_board_fan_rpm Rear fan speed measured on its tach signal.",
+           "# TYPE ds1812_board_fan_rpm gauge"]
+    out += ['ds1812_board_fan_rpm{fan="%s"} %d' % kv for kv in sorted(rpm.items())]
+    out += ["# HELP ds1812_board_fan_fault 1 while a rear fan is seen stopped.",
+            "# TYPE ds1812_board_fan_fault gauge",
+            "ds1812_board_fan_fault %d" % fault]
+    if cpu_mean is not None:
+        out += ["# HELP ds1812_board_cpu_temp_mean_celsius CPU temperature mean used by the fan curve.",
+                "# TYPE ds1812_board_cpu_temp_mean_celsius gauge",
+                "ds1812_board_cpu_temp_mean_celsius %.1f" % cpu_mean]
+    out += ["# HELP ds1812_board_bay_led Bay LED: 0 off, 1 green, 2 orange.",
+            "# TYPE ds1812_board_bay_led gauge"]
+    disks = {}
+    for bay, host in sorted(bays.items()):
+        disk = bay_disk(host) or ""
+        disks[bay] = disk
+        if bay in bay_led:
+            out.append('ds1812_board_bay_led{bay="%d",disk="%s"} %d' % (bay, disk, led[bay_led[bay]]))
+    out += ["# HELP ds1812_board_bay_disk_temp_celsius Temperature of the disk in each bay.",
+            "# TYPE ds1812_board_bay_disk_temp_celsius gauge"]
+    out += ['ds1812_board_bay_disk_temp_celsius{bay="%d",disk="%s"} %.1f' % (bay, d, temps[d])
+            for bay, d in sorted(disks.items()) if d in temps]
+    tmp = METRICS + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, METRICS)
+
+
 def main():
     cfg = configparser.ConfigParser()
     cfg.read_dict(DEFAULTS)
@@ -462,6 +505,10 @@ def main():
                             LED_GREEN: "green", LED_ORANGE: "orange"}[want_led]))
                     except (OSError, RuntimeError) as e:
                         log("bay %d LED: %s" % (bay, e))
+            try:
+                write_metrics(ctl.level, cs, rpm, int(fault), bays, bay_led, dt)
+            except OSError as e:
+                log("metrics: %s" % e)
 
         if now >= next_tach:
             next_tach = now + tach_interval
@@ -492,6 +539,10 @@ def main():
 
     panel.send("5")                                  # power LED blinking
     panel.send("7")                                  # status off
+    try:
+        os.remove(METRICS)                           # no daemon, no fan metrics
+    except OSError:
+        pass
     log("stopped")
 
 

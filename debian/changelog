@@ -1,3 +1,11 @@
+ds1812-board (0.3.0-1~debian13) trixie; urgency=medium
+
+  * ds1812-boardd: drive the LEDs of bays 7 and 8 (SiI3132 ports, GPIO47/45
+    and GPIO29/46, green/amber, 1 = lit; checked on the box): same rules as
+    bays 1-6.
+
+ -- Jean Lubatti <jean@lubatti.eu>  Sat, 12 Dec 2026 15:00:00 +0100
+
 ds1812-board (0.2.2-1~debian13) trixie; urgency=medium
 
   * ds1812-boardd: refuse to start unless the machine looks like a DS1812+

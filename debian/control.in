@@ -4,6 +4,7 @@ Architecture: all
 Maintainer: Jean Lubatti <jean@lubatti.eu>
 Installed-Size: @SIZE@
 Depends: python3, smartmontools, initramfs-tools, systemd
+Suggests: prometheus-node-exporter
 Section: admin
 Priority: optional
 Homepage: https://blog.lubatti.eu/

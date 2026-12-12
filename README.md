@@ -15,6 +15,20 @@ nothing without the Synology boot flash.
 
 Settings: `/etc/ds1812-board.conf`. State: `/run/ds1812-board/state`. Log: `journalctl -u ds1812-boardd`.
 
+**Metrics.** With `prometheus-node-exporter` installed, the daemon also writes
+`/var/lib/prometheus/node-exporter/ds1812-board.prom` for its textfile collector:
+
+| Metric | What |
+|---|---|
+| `ds1812_board_fan_duty_percent` | fan level sent to the microcontroller |
+| `ds1812_board_fan_rpm{fan}` | speed of each rear fan |
+| `ds1812_board_fan_fault` | 1 while a rear fan is seen stopped |
+| `ds1812_board_cpu_temp_mean_celsius` | CPU temperature mean used by the fan curve |
+| `ds1812_board_bay_led{bay,disk}` | bay LED: 0 off, 1 green, 2 orange |
+| `ds1812_board_bay_disk_temp_celsius{bay,disk}` | temperature of the disk in each bay |
+
+The file is removed when the daemon stops.
+
 ## Requirements
 
 - A DS1812+ booted by its own flash module, with a `title DEBIAN` entry in

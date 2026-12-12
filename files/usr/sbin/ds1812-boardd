@@ -326,8 +326,21 @@ def smart_failed(disk):
     return bool(r.returncode & 0x08)
 
 
-def board_check():
-    """Reasons why this machine does not look like a DS1812+ (empty list: it does)."""
+def has_flash():
+    """True if the Synology USB boot flash (model 'Diskstation') is attached."""
+    for d in glob.glob("/sys/block/sd*/device/model"):
+        try:
+            if open(d).read().strip() == "Diskstation":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def board_check(flash_wait=60):
+    """Reasons why this machine does not look like a DS1812+ (empty list: it does).
+    The USB flash can show up after the daemon starts at boot (seen 2026-12-12: 0.3 s
+    late): wait up to flash_wait seconds for it, but only if the board and CPU match."""
     why = []
     try:
         product = open("/sys/class/dmi/id/product_name").read().strip()
@@ -341,14 +354,12 @@ def board_check():
         cpu = ""
     if "D2700" not in cpu:
         why.append("CPU is not an Atom D2700")
-    flash = False
-    for d in glob.glob("/sys/block/sd*/device/model"):
-        try:
-            flash = flash or open(d).read().strip() == "Diskstation"
-        except OSError:
-            pass
-    if not flash:
-        why.append("no Synology boot flash (USB model 'Diskstation')")
+    deadline = time.monotonic() + (0 if why else flash_wait)
+    while not has_flash():
+        if time.monotonic() >= deadline:
+            why.append("no Synology boot flash (USB model 'Diskstation')")
+            break
+        time.sleep(1)
     return why
 
 

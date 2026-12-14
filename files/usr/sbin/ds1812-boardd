@@ -176,7 +176,8 @@ def disk_temps():
 
 def udev_ident(disk):
     """(model, serial) of a block device from the udev database; the model falls back to
-    sysfs (cut to 16 characters), the serial to "". Model padding is stripped."""
+    sysfs (cut to 16 characters), the serial to "". Runs of spaces in the model become
+    one space, as lsblk shows it."""
     model = serial = ""
     try:
         with open("/sys/block/%s/dev" % disk) as f:
@@ -185,7 +186,7 @@ def udev_ident(disk):
             for line in f:
                 if line.startswith("E:ID_MODEL_ENC="):
                     raw = line[len("E:ID_MODEL_ENC="):].rstrip("\n")
-                    model = raw.encode("latin-1").decode("unicode_escape").strip()
+                    model = raw.encode("latin-1").decode("unicode_escape")
                 elif line.startswith("E:ID_SERIAL_SHORT="):
                     serial = line[len("E:ID_SERIAL_SHORT="):].strip()
     except (OSError, UnicodeError):
@@ -193,10 +194,10 @@ def udev_ident(disk):
     if not model:
         try:
             with open("/sys/block/%s/device/model" % disk) as f:
-                model = f.read().strip()
+                model = f.read()
         except OSError:
             pass
-    return model, serial
+    return " ".join(model.split()), serial
 
 
 def disk_groups(cfg):
@@ -207,12 +208,16 @@ def disk_groups(cfg):
         if not sect.startswith("disks "):
             continue
         name, s = sect[len("disks "):].strip(), cfg[sect]
-        models = [p.strip() for p in s.get("models", "").splitlines() if p.strip()]
-        serials = [p.strip() for p in s.get("serials", "").splitlines() if p.strip()]
-        try:
-            low, high = s.getfloat("low"), s.getfloat("high")
-        except ValueError:
-            low = high = None
+        try:                                         # raw: a % is no interpolation
+            models = [" ".join(p.split()) for p in s.get("models", "", raw=True).splitlines()
+                      if p.strip()]
+            serials = [p.strip() for p in s.get("serials", "", raw=True).splitlines()
+                       if p.strip()]
+            low = s.getfloat("low", raw=True)
+            high = s.getfloat("high", raw=True)
+        except (ValueError, configparser.Error):
+            problems.append("[%s]: unreadable value" % sect)
+            continue
         if not name:
             problems.append("[%s]: no group name" % sect)
         elif not models and not serials:

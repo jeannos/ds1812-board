@@ -15,6 +15,22 @@ nothing without the Synology boot flash.
 
 Settings: `/etc/ds1812-board.conf`. State: `/run/ds1812-board/state`. Log: `journalctl -u ds1812-boardd`.
 
+**Disk groups.** Disks of different kinds can have their own temperature range: a
+`[disks <name>]` section lists model and/or serial glob patterns with a `low` and a `high`
+temperature. A disk joins the first group that matches it; disks in no group use
+`disk_low`/`disk_high` of `[fans]`. For example, to let SSDs run warmer than the hard disks:
+
+```ini
+[disks ssd]
+models =
+    SK hynix SC210*
+    APPLE SSD *
+low = 55
+high = 70
+```
+
+The log names each disk's group when the daemon first sees it.
+
 **Metrics.** With `prometheus-node-exporter` installed, the daemon also writes
 `/var/lib/prometheus/node-exporter/ds1812-board.prom` for its textfile collector:
 

@@ -22,11 +22,17 @@ Hardware facts (found on the box, see the project notes):
   LEDs are GPIO outputs, 1 = lit: bay 7 green GPIO47, amber GPIO45; bay 8 green
   GPIO29, amber GPIO46 (checked on the box 2026-12-12).
 
+Disk groups: [disks <name>] sections of the settings give the disks whose model or
+serial matches one of their glob patterns their own disk curve (low, high); a disk
+in no group uses disk_low/disk_high of [fans]. The full model and serial come from
+the udev database (sysfs cuts the model to 16 characters).
+
 Metrics: when the node exporter's textfile directory exists, the fan level and speeds,
 the fan fault flag, the CPU mean, the bay LEDs and the disk temperatures per bay are
 written to ds1812-board.prom there (removed when the daemon stops).
 """
 import configparser
+import fnmatch
 import glob
 import os
 import select
@@ -56,7 +62,7 @@ DEFAULTS = {
         # cpu_high at full speed, linear in between. Measured 2026-12-11 (case closed,
         # one disk): 4 threads at 100 % settle at 64-65 C with the fans at 10 %.
         "cpu_low": "65", "cpu_high": "75",
-        # Disk curve (hottest disk), same idea.
+        # Disk curve, same idea, for the disks in no [disks <name>] group.
         "disk_low": "40", "disk_high": "50",
         # Lowest duty (%), 10 to 35. The fans never stop.
         "min_duty": "10",
@@ -166,6 +172,65 @@ def disk_temps():
         blk = glob.glob(d + "/device/block/*")
         out[os.path.basename(blk[0]) if blk else dev] = t
     return out
+
+
+def udev_ident(disk):
+    """(model, serial) of a block device from the udev database; the model falls back to
+    sysfs (cut to 16 characters), the serial to "". Model padding is stripped."""
+    model = serial = ""
+    try:
+        with open("/sys/block/%s/dev" % disk) as f:
+            majmin = f.read().strip()
+        with open("/run/udev/data/b" + majmin) as f:
+            for line in f:
+                if line.startswith("E:ID_MODEL_ENC="):
+                    raw = line[len("E:ID_MODEL_ENC="):].rstrip("\n")
+                    model = raw.encode("latin-1").decode("unicode_escape").strip()
+                elif line.startswith("E:ID_SERIAL_SHORT="):
+                    serial = line[len("E:ID_SERIAL_SHORT="):].strip()
+    except (OSError, UnicodeError):
+        pass
+    if not model:
+        try:
+            with open("/sys/block/%s/device/model" % disk) as f:
+                model = f.read().strip()
+        except OSError:
+            pass
+    return model, serial
+
+
+def disk_groups(cfg):
+    """[(name, model globs, serial globs, low, high)] from the [disks <name>] sections,
+    in file order, and the list of problems found (bad sections are left out)."""
+    groups, problems = [], []
+    for sect in cfg.sections():
+        if not sect.startswith("disks "):
+            continue
+        name, s = sect[len("disks "):].strip(), cfg[sect]
+        models = [p.strip() for p in s.get("models", "").splitlines() if p.strip()]
+        serials = [p.strip() for p in s.get("serials", "").splitlines() if p.strip()]
+        try:
+            low, high = s.getfloat("low"), s.getfloat("high")
+        except ValueError:
+            low = high = None
+        if not name:
+            problems.append("[%s]: no group name" % sect)
+        elif not models and not serials:
+            problems.append("[%s]: no models or serials" % sect)
+        elif low is None or high is None or not low < high:
+            problems.append("[%s]: low and high needed, low below high" % sect)
+        else:
+            groups.append((name, models, serials, low, high))
+    return groups, problems
+
+
+def disk_group(groups, model, serial):
+    """First group whose model or serial patterns match, or None."""
+    for g in groups:
+        if (any(fnmatch.fnmatchcase(model, p) for p in g[1])
+                or (serial and any(fnmatch.fnmatchcase(serial, p) for p in g[2]))):
+            return g
+    return None
 
 
 def curve(t, low, high, min_duty):
@@ -428,6 +493,9 @@ def main():
     tach_interval, tach_sample = W.getfloat("tach_interval"), W.getfloat("tach_sample")
     stalled = W.getint("stalled_rpm")
     smart_interval = W.getfloat("smart_interval")
+    groups, problems = disk_groups(cfg)
+    for p in problems:
+        log("disk group ignored: %s" % p)
 
     why = board_check()
     if why and not cfg["board"].getboolean("force"):
@@ -466,6 +534,9 @@ def main():
     next_smart = 0.0
     log("started: cpu %s-%s C, disk %s-%s C, min duty %d"
         % (cpu_low, cpu_high, disk_low, disk_high, min_duty))
+    for name, _, _, low, high in groups:
+        log("disk group %r: %s-%s C" % (name, low, high))
+    disk_grp = {}                                    # disk -> group name last logged
 
     next_tach = time.monotonic() + 15                # let the fans settle first
     stalls = 0
@@ -482,8 +553,16 @@ def main():
             if ct is not None:
                 cpu_hist = (cpu_hist + [ct])[-smooth_n:]
             cs = sum(cpu_hist) / len(cpu_hist) if ct is not None and cpu_hist else None
-            want = max(curve(cs, cpu_low, cpu_high, min_duty),
-                       curve(max(dt.values()), disk_low, disk_high, min_duty) if dt else min_duty)
+            want = curve(cs, cpu_low, cpu_high, min_duty)
+            for disk, t in dt.items():
+                model, serial = udev_ident(disk)
+                g = disk_group(groups, model, serial)
+                gname = g[0] if g else "(default)"
+                if disk_grp.get(disk) != gname:
+                    log("disk %s (%s): group %s" % (disk, model or "?", gname))
+                    disk_grp[disk] = gname
+                low, high = (g[3], g[4]) if g else (disk_low, disk_high)
+                want = max(want, curve(t, low, high, min_duty))
             if fault:
                 want = 99
             old = ctl.level

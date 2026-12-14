@@ -1,3 +1,13 @@
+ds1812-board (0.5.0-1~debian13) trixie; urgency=medium
+
+  * ds1812-boardd: disk groups. A [disks <name>] section of the settings
+    gives the disks whose model or serial matches its glob patterns their
+    own temperature range (low, high); disks in no group keep disk_low and
+    disk_high. Each disk now has its own curve, the highest demand wins.
+    Full model and serial from the udev database (sysfs cuts the model).
+
+ -- Jean Lubatti <jean@lubatti.eu>  Mon, 14 Dec 2026 21:00:00 +0100
+
 ds1812-board (0.4.1-1~debian13) trixie; urgency=medium
 
   * ds1812-boardd: at boot, wait up to 60 s for the Synology USB flash

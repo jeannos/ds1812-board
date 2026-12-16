@@ -6,7 +6,7 @@ Debian 13 platform support for the Synology DS1812+, without DSM.
 |---|---|
 | `ds1812-boardd` | daemon: fan level from the CPU and disk temperatures, fan speed watch (both rear fans), status and power LEDs, bay LEDs 1-8, beeper, power button (hold 2 s = clean shutdown) |
 | `ds1812-board-macs` | gives LAN1 and LAN2 the unit's own MAC addresses, read from the `vender` file on the boot flash (systemd `.link` files) |
-| `ds1812-flash-kernel` | copies the newest kernel and initrd to the boot flash, keeps the previous one in `/debian/prev`; run by the kernel and initramfs hooks |
+| `ds1812-flash-kernel` | copies the newest kernel and initrd to the boot flash, keeps the previous one in `/debian/prev` (only a copy verified on the device, `SHA256SUMS` next to it, goes there); one run at a time, never on a damaged FAT; run by the kernel and initramfs hooks |
 | `ds1812-board` | sends one command to the front-panel microcontroller by hand |
 
 **Only for a DS1812+.** The daemon checks the machine first (DMI product "GRANITE WELL", Atom

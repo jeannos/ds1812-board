@@ -3,7 +3,7 @@ Version: @VERSION@
 Architecture: all
 Maintainer: Jean Lubatti <jean@lubatti.eu>
 Installed-Size: @SIZE@
-Depends: python3, smartmontools, initramfs-tools, systemd
+Depends: python3, smartmontools, initramfs-tools, systemd, dosfstools
 Suggests: prometheus-node-exporter
 Section: admin
 Priority: optional

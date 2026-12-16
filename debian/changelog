@@ -1,16 +1,21 @@
 ds1812-board (0.5.1-1~debian13) trixie; urgency=medium
 
-  * ds1812-flash-kernel: /debian/VERSION now marks the current copy as
-    verified. It is removed before the current files are replaced and
-    written only after they read back right from the device. A copy without
-    it (an update that failed half-way) is never moved to /debian/prev, so
-    prev keeps the last kernel known good. Before, a run after a failed final
-    check moved the bad copy over the good one.
-  * ds1812-flash-kernel: temporary files left by a failed or interrupted run
-    are removed (and counted as free space by --dry-run). Before, they were
+  * ds1812-flash-kernel: a copy is verified when its files match the
+    SHA256SUMS written next to them, only after they read back right from
+    the device (copies from before 0.5.1, without SHA256SUMS, count as
+    verified when they are byte for byte a kernel of /boot). Only a verified
+    copy is moved to /debian/prev, so prev keeps the last kernel known good.
+    Before, a run after a failed final check moved the bad copy over it.
+  * ds1812-flash-kernel: when the files are right and only VERSION or
+    SHA256SUMS is missing, they are written without copying anything.
+  * ds1812-flash-kernel: temporary files left by an interrupted run are
+    removed (and counted as free space by --dry-run). Before, they were
     counted as used and every later update failed for lack of space.
-  * tests/flash-kernel-test.sh: the update cases on a loop copy of a flash
-    image (root).
+  * ds1812-flash-kernel: runs are serialised by a lock
+    (/run/lock/ds1812-flash-kernel.lock, 15 min wait), and nothing is
+    written when fsck.fat -n reports a damaged FAT. Depends on dosfstools.
+  * tests/flash-kernel-test.sh: 11 cases on a loop copy of a flash image
+    (root).
 
  -- Jean Lubatti <jean@lubatti.eu>  Wed, 16 Dec 2026 08:37:22 +0100
 

@@ -4,7 +4,7 @@
 #
 #   flash partition 2 (FAT):  /debian/vmlinuz, /debian/initrd.img        = booted by entry DEBIAN
 #                             /debian/prev/vmlinuz, /debian/prev/initrd.img = the version before
-#                             /debian/VERSION, /debian/prev/VERSION
+#                             /debian/VERSION, /debian/SHA256SUMS (and the same in prev/)
 #
 # Called by /etc/kernel/postinst.d and /etc/initramfs/post-update.d with the kernel
 # version as first argument (ignored: the flash always gets the NEWEST installed kernel
@@ -15,17 +15,20 @@
 # content (p1 has EFI/boot/SynoBootLoader.conf): if anything does not match, nothing is
 # written and the hook fails loudly.
 #
-# /debian/VERSION marks the current copy as verified: it is removed before the current
-# files are replaced and written back only once they read back right from the device. A
-# current copy without VERSION (an update that failed half-way) is never copied to prev/,
-# so prev/ keeps the last kernel known good. Temporary files left by a failed run are
-# removed (and counted as free space by --dry-run).
+# A copy is VERIFIED when its files match the SHA256SUMS written next to them, which is
+# done only after they were read back right from the device (copies written before
+# 0.5.1 have no SHA256SUMS: they count as verified when they are byte for byte a kernel
+# of /boot). Only a verified copy is moved to prev/, so prev/ keeps the last kernel known
+# good, whatever happened to an update. Runs are serialised by a lock; the FAT is checked
+# (fsck.fat -n) before anything is written; temporary files of an interrupted run are
+# removed.
 set -eEuo pipefail
 
 DRY=0
 case "${1:-}" in --dry-run) DRY=1 ;; esac
 
 MNT=/run/ds1812-flash
+LOCK=/run/lock/ds1812-flash-kernel.lock
 log() { echo "ds1812-flash-kernel: $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
@@ -54,14 +57,66 @@ newest_kernel() {
     [ -n "$best" ] && echo "$best"
 }
 
+# Lines of fsck.fat -n (read-only) other than the known harmless ones; empty = FAT sound.
+# On the Synology flash fsck.fat exits 1 just for the empty label of the boot sector.
+fat_problems() {
+    local out
+    out=$(fsck.fat -n "$1" 2>&1) || true
+    printf '%s\n' "$out" | grep -vE \
+        -e "^fsck\.fat [0-9.]+ \(" \
+        -e "^Label '' stored in boot sector is not valid\.$" \
+        -e "^  Auto-removing label from boot sector\.$" \
+        -e "^Leaving filesystem unchanged\.$" \
+        -e "^$1: [0-9]+ files, [0-9]+/[0-9]+ clusters$" \
+        -e '^$' | head -5 || true
+}
+
+# Is the copy in directory $1 verified? Prints its version (or "unknown") when it is.
+copy_verified() {
+    local d=$1 v
+    [ -f "$d/vmlinuz" ] && [ -f "$d/initrd.img" ] || return 1
+    if [ -f "$d/SHA256SUMS" ]; then
+        [ "$(awk '{print $2}' "$d/SHA256SUMS" | sort | tr '\n' ' ')" = "initrd.img vmlinuz " ] || return 1
+        (cd "$d" && sha256sum --quiet --strict -c SHA256SUMS) >/dev/null 2>&1 || return 1
+        cat "$d/VERSION" 2>/dev/null || echo unknown
+        return 0
+    fi
+    # written before 0.5.1: verified only if it is byte for byte a kernel of /boot
+    for v in /boot/vmlinuz-*; do
+        [ -e "$v" ] || continue
+        v=${v#/boot/vmlinuz-}
+        if cmp -s "/boot/vmlinuz-$v" "$d/vmlinuz" && cmp -s "/boot/initrd.img-$v" "$d/initrd.img"; then
+            echo "$v"; return 0
+        fi
+    done
+    return 1
+}
+
+# VERSION + SHA256SUMS of $ver in directory $1 (its files are known to equal /boot's)
+write_markers() {
+    local d=$1
+    printf '%s  vmlinuz\n%s  initrd.img\n' \
+        "$(sha256sum < "/boot/vmlinuz-$ver" | cut -d' ' -f1)" \
+        "$(sha256sum < "/boot/initrd.img-$ver" | cut -d' ' -f1)" > "$d/SHA256SUMS.tmp"
+    echo "$ver" > "$d/VERSION.tmp"
+    sync
+    mv "$d/VERSION.tmp" "$d/VERSION"
+    mv "$d/SHA256SUMS.tmp" "$d/SHA256SUMS"
+    sync
+}
+
 cleanup() {
     # a failed update leaves no temporary file behind (they would count as used space)
-    if [ "$DRY" = 0 ] && mountpoint -q "$MNT/p2" && [ -n "${D:-}" ]; then
+    if [ "$DRY" = 0 ] && [ -n "${D:-}" ] && mountpoint -q "$MNT/p2"; then
         rm -f "$D"/*.tmp "$D"/prev/*.tmp 2>/dev/null || true
     fi
     mountpoint -q "$MNT/p1" && umount "$MNT/p1"; mountpoint -q "$MNT/p2" && umount "$MNT/p2"; true
 }
 trap cleanup EXIT
+
+# one run at a time (unattended-upgrades hooks, update-initramfs by hand, ds1812-board-macs)
+exec 9>"$LOCK"
+flock -w 900 9 || die "another ds1812-flash-kernel run has held the flash for 15 minutes: nothing written"
 
 dev=$(find_flash) || die "boot flash not found (Synology Diskstation USB device): nothing written"
 ver=$(newest_kernel) || die "no kernel with an initrd in /boot"
@@ -73,31 +128,41 @@ mount -o ro "${dev}1" "$MNT/p1"
 grep -q '^title DEBIAN$' "$MNT/p1/EFI/boot/SynoBootLoader.conf" || die "boot menu has no DEBIAN entry"
 umount "$MNT/p1"
 
+# a FAT damaged by a power cut (cross-linked chains...) is never written to
+problems=$(fat_problems "${dev}2")
+[ -z "$problems" ] || die "fsck.fat -n ${dev}2 reports: $(echo "$problems" | tr '\n' ' ')- check the flash by hand: nothing written"
+
 mount -o "$([ $DRY = 1 ] && echo ro || echo rw)" "${dev}2" "$MNT/p2"
 D=$MNT/p2/debian
 [ -d "$D" ] || die "${dev}2 has no /debian directory"
 
 cur=$(cat "$D/VERSION" 2>/dev/null || echo unknown)
-if [ "$cur" = "$ver" ] \
-   && cmp -s "/boot/vmlinuz-$ver" "$D/vmlinuz" \
-   && cmp -s "/boot/initrd.img-$ver" "$D/initrd.img"; then
-    log "flash already has $ver: nothing to do"
+if cmp -s "/boot/vmlinuz-$ver" "$D/vmlinuz" && cmp -s "/boot/initrd.img-$ver" "$D/initrd.img"; then
+    if [ "$cur" = "$ver" ] && [ "$(copy_verified "$D" || true)" = "$ver" ] && [ -f "$D/SHA256SUMS" ]; then
+        log "flash already has $ver: nothing to do"
+        exit 0
+    fi
+    # the files are right (read from the device by this fresh mount), the markers are not
+    if [ $DRY = 1 ]; then log "dry run: flash has $ver, would write VERSION and SHA256SUMS"; exit 0; fi
+    write_markers "$D"
+    log "flash already had $ver: VERSION and SHA256SUMS written"
     exit 0
 fi
 
-# temporary files of a failed earlier run: removed below, so they count as free space
+# temporary files of an interrupted run (the FAT is sound: removing them frees only them)
 tmp_left=0
 for f in "$D"/*.tmp "$D"/prev/*.tmp; do
     if [ -f "$f" ]; then tmp_left=$(( tmp_left + $(stat -c %s "$f") )); fi
 done
 [ $DRY = 1 ] || rm -f "$D"/*.tmp "$D"/prev/*.tmp
+free=$(( $(stat -f -c '%a * %S' "$MNT/p2") ))
+[ $DRY = 0 ] || free=$(( free + tmp_left ))   # dry run: they are still there
 
-# the current copy goes to prev/ only if it was verified (VERSION present)
+# the current copy goes to prev/ only if it is verified
 rotate=0
-[ -f "$D/VERSION" ] && [ -f "$D/vmlinuz" ] && [ -f "$D/initrd.img" ] && rotate=1
+if cur_ok=$(copy_verified "$D"); then rotate=1; cur=$cur_ok; fi
 
 need=$(( $(stat -c %s "/boot/vmlinuz-$ver") + $(stat -c %s "/boot/initrd.img-$ver") ))
-free=$(( $(stat -f -c '%a * %S' "$MNT/p2") + tmp_left ))
 if [ $rotate = 1 ]; then
     # the copy to prev/ replaces the old prev/ files, so count them as free space
     old_prev=$(( $(stat -c %s "$D/prev/vmlinuz" 2>/dev/null || echo 0) + $(stat -c %s "$D/prev/initrd.img" 2>/dev/null || echo 0) ))
@@ -108,7 +173,7 @@ if [ $rotate = 1 ]; then
     fi
 else
     # unverified current copy: replaced in place, prev/ is kept as it is
-    [ -f "$D/VERSION" ] || log "current copy on the flash not verified ($cur): kept out of prev/"
+    log "current copy on the flash not verified ($cur): kept out of prev/"
     if [ "$free" -lt $(( need + 1048576 )) ]; then
         die "not enough space on ${dev}2: free $free, need $need"
     fi
@@ -120,10 +185,12 @@ if [ $DRY = 1 ]; then
     exit 0
 fi
 
-# 1. verified current -> prev
+# 1. verified current -> prev (prev/ is unverified until its markers are written)
 if [ $rotate = 1 ]; then
     mkdir -p "$D/prev"
-    rm -f "$D/prev/vmlinuz" "$D/prev/initrd.img" "$D/prev/VERSION"
+    rm -f "$D/prev/SHA256SUMS" "$D/prev/VERSION"
+    sync
+    rm -f "$D/prev/vmlinuz" "$D/prev/initrd.img"
     cp "$D/vmlinuz" "$D/prev/vmlinuz.tmp"
     cp "$D/initrd.img" "$D/prev/initrd.img.tmp"
     sync
@@ -131,11 +198,15 @@ if [ $rotate = 1 ]; then
         || die "copy of the current kernel to prev/ does not match"
     mv "$D/prev/vmlinuz.tmp" "$D/prev/vmlinuz"
     mv "$D/prev/initrd.img.tmp" "$D/prev/initrd.img"
-    echo "$cur" > "$D/prev/VERSION"
+    (cd "$D/prev" && sha256sum vmlinuz initrd.img > SHA256SUMS.tmp)
+    echo "$cur" > "$D/prev/VERSION.tmp"
+    sync
+    mv "$D/prev/VERSION.tmp" "$D/prev/VERSION"
+    mv "$D/prev/SHA256SUMS.tmp" "$D/prev/SHA256SUMS"
 fi
 
-# 2. the current copy is about to change: no longer verified until the final check
-rm -f "$D/VERSION"
+# 2. the current copy is about to change: unverified until the final check
+rm -f "$D/SHA256SUMS" "$D/VERSION"
 sync
 
 # 3. new kernel to temporary names, verify, then rename into place
@@ -147,6 +218,7 @@ sync
 mv "$D/vmlinuz.tmp" "$D/vmlinuz"
 mv "$D/initrd.img.tmp" "$D/initrd.img"
 sync
+
 # 4. read back from the device itself, not from the page cache; only then mark it verified
 umount "$MNT/p2"
 blockdev --flushbufs "${dev}2"
@@ -154,8 +226,6 @@ mount -o ro "${dev}2" "$MNT/p2"
 { cmp -s "/boot/vmlinuz-$ver" "$D/vmlinuz" && cmp -s "/boot/initrd.img-$ver" "$D/initrd.img"; } \
     || die "final check failed: check the flash by hand (previous kernel is in /debian/prev)"
 umount "$MNT/p2"
-mount -o rw "${dev}2" "$MNT/p2"
-echo "$ver" > "$D/VERSION"
-sync
-[ "$(cat "$D/VERSION")" = "$ver" ] || die "could not write $D/VERSION"
+mount -o rw "${dev}2" "$MNT/p2"   # if this fails, the next run sees right files and writes the markers
+write_markers "$D"
 log "installed $ver on the flash (previous: $cur)"

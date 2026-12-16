@@ -42,7 +42,15 @@ prep() {
         printf 'fs0:\r\n\\EFI\\boot\\SynoBootLoader.efi\r\n' > "$w/m/startup.nsh"
     fi
     MF install || { off; echo "FAIL: install"; exit 1; }
-    if [ "$2" = permanent ]; then MF arm; MF permanent; else MF arm; fi
+    MF arm
+    if [ "$2" = permanent ]; then
+        # permanent needs a test boot of this program that applied the fix: written here as
+        # mtrrfix.efi writes it (the real one is case T1), then the report is cleared again
+        printf 0 > "$B/SynoBootLoader.default"
+        printf 'test mode, disarm ok\napplied: registers 1 and 6 read back as option B\nnext: DebianBoot (no memmap)\n' > "$w/m/EFI/ds1812/mtrrfix.txt"
+        MF permanent || { off; echo "FAIL: permanent"; exit 1; }
+        rm "$w/m/EFI/ds1812/mtrrfix.txt"
+    fi
     off
 }
 # boot NAME FAULTY [SECONDS]: what the console showed, in $w/last.txt

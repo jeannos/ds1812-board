@@ -84,12 +84,20 @@ sudo ds1812-mtrrfix permanent   # every boot goes through the chain
 ```
 
 In test mode the program first puts the menu back on the usual entry: if anything hangs, a
-power cycle (hold the power button) gives the usual boot. `remove` puts the menu back as it
-was. Removing the package leaves the chain on the flash, so the box keeps booting.
+power cycle (hold the power button) gives the usual boot. `permanent` refuses until the
+program on the flash has done such a test boot and applied the fix (its report says so, and
+the running system has the fix). `remove` puts the menu back without the chain. Removing the
+package leaves the chain on the flash, so the box keeps booting.
 
 When a new package brings a different `mtrrfix.efi`, `status` says so; it is tried once in
 test mode before it becomes permanent: `test`, `update`, `arm`, reboot, `status`,
 `permanent`.
+
+The chain's two menus are derived from `SynoBootLoader.conf` (the same menu, with and without
+`memmap` on `DEBIAN`). After editing that menu, run `ds1812-mtrrfix refresh`: until then
+`status` reports the difference and `arm` and `permanent` refuse. The tool refuses menus it
+might read differently from GRUB (indented or `title=` lines, `DEBIAN` not first, another
+`memmap`).
 
 `/EFI/ds1812/mtrrfix.txt` on partition 1 is the program's report (in test mode, or when the
 fix could not be applied). The source is in `efi/` (gnu-efi); `tests/mtrrfix-chain-test.sh`

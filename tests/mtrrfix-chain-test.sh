@@ -2,6 +2,8 @@
 # Test ds1812-mtrrfix against a copy of a boot flash image on a loop device. Needs root
 # (losetup, mount, fsck.fat) and a built efi/mtrrfix.efi (make -C efi). The image is your own
 # flash backup: partition 1 with EFI/boot/SynoBootLoader.efi and a menu with a DEBIAN entry.
+# The running system (/proc/mtrr, /proc/cmdline) is faked; a test boot is simulated by
+# writing what mtrrfix.efi writes (the entry file back to 0, its report).
 # Usage: sudo tests/mtrrfix-chain-test.sh <flash.img>      SCRIPT=<path>: test another copy
 set -eEuo pipefail
 img=${1:?usage: $0 <flash image>}
@@ -13,12 +15,19 @@ trap 'umount "$w/m" 2>/dev/null || true; umount "$w/run" 2>/dev/null || true; [ 
 cp "$img" "$w/flash.img"; chmod 600 "$w/flash.img"
 lo=$(losetup -fP --show "$w/flash.img")
 mkdir -p "$w/m" "$w/run" "$w/bin"
-# the script, pointed at the loop device, its own mount point and lock
+# the script, pointed at the loop device, its own mount point, a fake running system
 sed -e "s|^    dev=\$(find_flash).*|    dev=$lo|" -e 's|PART=\${dev}1|PART=${dev}p1|' \
-    -e "s|^MNT=.*|MNT=$w/run|" \
+    -e "s|^MNT=.*|MNT=$w/run|" -e "s|/proc/mtrr|$w/mtrr|g" -e "s|/proc/cmdline|$w/cmdline|g" \
     "${SCRIPT:-$here/files/usr/sbin/ds1812-mtrrfix}" > "$w/mf"
+grep -q "dev=$lo" "$w/mf" && grep -q "$w/mtrr" "$w/mf" || { echo "test setup: the script did not take the test paths" >&2; exit 1; }
 printf '#!/bin/sh\necho "$*" >> %s/mount.log\nexec /usr/bin/mount "$@"\n' "$w" > "$w/bin/mount"; chmod 755 "$w/bin/mount"
 export FLASH_LOCK=$w/lock DS1812_MTRRFIX_EFI=$efi
+M='memmap=1G$0x40000000'
+sys_fixed() { printf 'reg00: base=0x000000000 (    0MB), size= 2048MB, count=1: write-back\nreg01: base=0x0ffe00000 ( 4094MB), size=    2MB, count=1: write-protect\nreg06: base=0x080000000 ( 2048MB), size= 1024MB, count=1: write-back\n' > "$w/mtrr"
+              echo "BOOT_IMAGE=/vmlinuz root=/dev/mapper/sys-root ro" > "$w/cmdline"; }
+sys_faulty() { printf 'reg01: base=0x000000000 (    0MB), size= 3072MB, count=1: write-back\n' > "$w/mtrr"
+               echo "BOOT_IMAGE=/vmlinuz root=/dev/mapper/sys-root ro" > "$w/cmdline"; }
+sys_fixed
 # run, keep the output (grep -q on a pipe would kill the script under test with SIGPIPE)
 mfo() { out=$(PATH="$w/bin:$PATH" bash "$w/mf" "$@" 2>&1) && rc=0 || rc=$?; echo "$out"; return $rc; }
 mf() { mfo "$@" >/dev/null; }
@@ -26,8 +35,12 @@ expect() { local pat=$1 o; shift; o=$(mfo "$@" || true); grep -q -- "$pat" <<<"$
 refused() { local pat=$1; shift; ! mf "$@" && expect "$pat" "$@"; }
 on() { mount "${lo}p1" "$w/m"; B=$w/m/EFI/boot; }; off() { umount "$w/m"; }
 ok() { echo "PASS: $*"; }; ko() { echo "FAIL: $*"; exit 1; }
-M='memmap=1G$0x40000000'
 kline() { awk '/^title /{ e = ($0 == "title DEBIAN") } e && /kernel /{ print; exit }' "$1"; }
+# what mtrrfix.efi does on a test boot: entry file back to 0, report
+REPORT_OK=$'mtrrfix 2\ntest mode, disarm ok\napplied: registers 1 and 6 read back as option B\nnext: DebianBoot (no memmap)\n'
+REPORT_NA=$'mtrrfix 2\ntest mode, disarm ok\nnot applied: state not the known bug\nnext: DebianSafe (memmap)\n'
+test_boot() { on; printf 0 > "$B/SynoBootLoader.default"; printf '%s' "${1:-$REPORT_OK}" > "$w/m/EFI/ds1812/mtrrfix.txt"; off; }
+set_menu() { on; cp "$1" "$B/SynoBootLoader.conf"; off; }
 
 on; cp "$B/SynoBootLoader.conf" "$w/box.conf"
 # a reader's menu from part 1: no memmap, DSM kept as the fallback
@@ -58,43 +71,58 @@ rm -rf "$w/m/EFI/ds1812" "$B"/Debian* "$B/SynoBootLoader.default" "$B/SynoBootLo
 # chain_cycle MENU INDEX: the whole life of the chain on one menu
 chain_cycle() {
     local menu=$1 n=$2
-    on; cp "$menu" "$B/SynoBootLoader.conf"; off
-    expect "installed in test mode" install && ok "install"
+    set_menu "$menu"
+    expect "installed in test mode" install && ok "install" || ko "install"
     on
     [ "$(grep -c '^title ' "$B/SynoBootLoader.conf")" = $((n + 1)) ] && [ "$(sed -n '$p' "$B/SynoBootLoader.conf")" = $'\tchainloader /EFI/ds1812/mtrrfix.efi' ] \
         && ok "chain appended as entry $n" || ko "chain entry"
     grep -qx 'default saved' "$B/SynoBootLoader.conf" && [ "$(cat "$B/SynoBootLoader.default")" = 0 ] && ok "test mode, disarmed" || ko "disarmed"
     cmp -s "$menu" "$B/SynoBootLoader.conf.before-chain" && ok "menu kept as .before-chain" || ko "before-chain"
     [[ $(kline "$B/DebianSafe.conf") == *" $M" ]] && [[ $(kline "$B/DebianBoot.conf") != *memmap=* ]] && ok "memmap in DebianSafe only" || ko "memmaps"
-    diff <(grep -v 'kernel ' "$menu") <(grep -v 'kernel ' "$B/DebianSafe.conf") >/dev/null \
-        && diff <(grep -v 'kernel ' "$menu") <(grep -v 'kernel ' "$B/DebianBoot.conf") >/dev/null \
-        && [ "$(grep -c kernel "$menu")" = "$(grep -c kernel "$B/DebianBoot.conf")" ] && ok "copies differ from the menu on the DEBIAN kernel line only" || ko "copies"
-    [ "$(diff "$menu" "$B/DebianSafe.conf" | grep -c '^>')" -le 1 ] && ok "only one line changed" || ko "more than one line"
+    [ "$(diff "$menu" "$B/DebianSafe.conf" | grep -c '^>' || true)" -le 1 ] && [ "$(diff "$menu" "$B/DebianBoot.conf" | grep -c '^>' || true)" -le 1 ] \
+        && [ "$(diff "$menu" "$B/DebianSafe.conf" | grep '^>' | grep -vc kernel || true)" = 0 ] && ok "copies differ from the menu on the DEBIAN kernel line only" || ko "copies"
     off
-    refused "already installed" install && ok "second install refused"
+    refused "already installed" install && ok "second install refused" || ko "second install"
+    refused "never tried" permanent && ok "permanent refused before any test boot" || ko "permanent untested"
     expect "armed" arm && on && [ "$(cat "$B/SynoBootLoader.default")" = "$n" ] && off && ok "armed: entry $n" || ko "arm"
-    expect "test mode, ARMED" status && ok "status armed"
+    expect "test mode, ARMED" status && expect "armed for a test boot of this program" status && ok "status armed" || ko "status armed"
+    refused "still armed" permanent && ok "permanent refused while armed (no boot yet)" || ko "permanent armed"
     expect "disarmed" disarm && on && [ "$(cat "$B/SynoBootLoader.default")" = 0 ] && off && ok "disarm" || ko "disarm"
-    mf arm; expect "permanent" permanent && on && grep -qx "default $n" "$B/SynoBootLoader.conf" && [ ! -e "$B/SynoBootLoader.default" ] && off \
-        && ok "permanent: default $n, no .default" || ko "permanent"
-    expect "PERMANENT" status && expect "same as the packaged" status && expect "files:    complete" status && ok "status permanent"
-    refused "permanent mode" arm && ok "arm refused when permanent"
-    expect "already has the packaged" update && ok "update: nothing to do"
+    refused "no report" permanent && ok "permanent refused after a manual disarm (no test boot)" || ko "permanent disarmed"
+    mf arm; test_boot "$REPORT_NA"
+    refused "did not apply" permanent && ok "permanent refused when the test boot did not apply the fix" || ko "permanent not applied"
+    mf arm; test_boot; sys_faulty
+    refused "running system does not have the fix" permanent && ok "permanent refused when the running system lacks the fix" || ko "permanent running"
+    sys_fixed
+    expect "permanent: every boot" permanent && on && grep -qx "default $n" "$B/SynoBootLoader.conf" && [ ! -e "$B/SynoBootLoader.default" ] \
+        && [ ! -e "$w/m/EFI/ds1812/armed.sha256" ] && off && ok "permanent: default $n, no .default, marker used up" || ko "permanent"
+    expect "PERMANENT" status && expect "same as the packaged" status && expect "files:    complete" status && ok "status permanent" || ko "status permanent"
+    refused "permanent mode" arm && ok "arm refused when permanent" || ko "arm permanent"
+    expect "already has the packaged" update && ok "update: nothing to do" || ko "update same"
     cp "$efi" "$w/new.efi"; printf 'x' >> "$w/new.efi"
-    DS1812_MTRRFIX_EFI=$w/new.efi refused "test mode first" update && ok "update refused when permanent"
+    DS1812_MTRRFIX_EFI=$w/new.efi refused "test mode first" update && ok "update refused when permanent" || ko "update permanent"
     expect "test mode, disarmed" test && on && grep -qx 'default saved' "$B/SynoBootLoader.conf" && [ "$(cat "$B/SynoBootLoader.default")" = 0 ] && off \
         && ok "back to test mode" || ko "test"
+    mf arm; test_boot   # a test boot of the OLD program
     DS1812_MTRRFIX_EFI=$w/new.efi expect "mtrrfix.efi updated" update && on && cmp -s "$w/new.efi" "$w/m/EFI/ds1812/mtrrfix.efi" && off && ok "update" || ko "update"
-    expect "DIFFERS from the packaged" status && ok "status sees the difference"
-    mf update
+    DS1812_MTRRFIX_EFI=$w/new.efi refused "never tried" permanent && ok "permanent refused for the new program (only the old one was tried)" || ko "permanent after update"
+    expect "DIFFERS from the packaged" status && ok "status sees the difference" || ko "status differs"
+    mf update; mf arm; test_boot; mf permanent
+    # the menu edited after install (new root=): copies stale, refresh rebuilds them
+    on; sed -i 's|root=\([^ ]*\)|root=/dev/NEWROOT|' "$B/SynoBootLoader.conf"; off
+    expect "does not match SynoBootLoader.conf" status && ok "status sees a menu edited since install" || ko "status drift"
+    mf test; refused "does not match" arm && ok "arm refused on stale copies" || ko "arm drift"
+    expect "rebuilt" refresh && on && grep -q 'root=/dev/NEWROOT' "$B/DebianBoot.conf" && grep -q 'root=/dev/NEWROOT' "$B/DebianSafe.conf" && off \
+        && ok "refresh: copies follow the menu" || ko "refresh"
+    expect "files:    complete" status && ok "complete again" || ko "complete after refresh"
     on; rm "$B/DebianSafe.efi"; off
-    refused "DebianSafe.efi missing" arm && refused "DebianSafe.efi missing" permanent && ok "arm and permanent refused on an incomplete chain"
-    expect "INCOMPLETE" status && ok "status incomplete"
-    on; echo "report" > "$w/m/EFI/ds1812/mtrrfix.txt"; off
-    expect "menu is back" remove && on && cmp -s "$menu" "$B/SynoBootLoader.conf" \
-        && [ -z "$(ls "$B" | grep -E 'Debian|\.default|before-chain' || true)" ] && [ ! -e "$w/m/EFI/ds1812" ] && off \
-        && ok "remove: menu byte for byte, no chain file left" || ko "remove"
-    refused "not installed" remove && ok "second remove refused"
+    refused "DebianSafe.efi missing" arm && refused "DebianSafe.efi missing" permanent && ok "arm and permanent refused on an incomplete chain" || ko "incomplete"
+    expect "INCOMPLETE" status && ok "status incomplete" || ko "status incomplete"
+    expect "menu is back" remove && on && [ -z "$(ls "$B" | grep -E 'Debian|\.default|before-chain' || true)" ] && [ ! -e "$w/m/EFI/ds1812" ] \
+        && grep -q 'root=/dev/NEWROOT' "$B/SynoBootLoader.conf" && sed 's|root=/dev/NEWROOT|X|' "$B/SynoBootLoader.conf" | cmp -s - <(sed 's|root=[^ ]*|X|' "$menu") && off \
+        && ok "remove: the edited menu without the chain, no chain file left" || ko "remove"
+    refused "not installed" remove && ok "second remove refused" || ko "second remove"
+    set_menu "$menu"; mf install; mf remove; on; cmp -s "$menu" "$B/SynoBootLoader.conf" && off && ok "install + remove: menu byte for byte" || ko "byte for byte"
 }
 
 echo "== 1. my menu (memmap on DEBIAN, DEBIAN-NO-MEMMAP second)"
@@ -103,15 +131,26 @@ echo "== 2. a reader's menu (no memmap, DSM entries, fallback)"
 chain_cycle "$w/reader.conf" 3
 
 echo "== 3. menus it must refuse"
-on; sed 's/^default 0$/default 1/' "$w/reader.conf" > "$B/SynoBootLoader.conf"; off
-refused "default 0" install && ok "default other than 0"
-on; sed 's/ttyS0,115200n8$/ttyS0,115200n8 memmap=512M$0x40000000/;' "$w/reader.conf" > "$B/SynoBootLoader.conf"; off
-refused "memmap= other than" install && ok "another memmap"
-on; { sed -n '1,6p' "$w/reader.conf"; sed -n '/^title SYNOLOGY_1/,$p' "$w/reader.conf"; echo; sed -n '/^title DEBIAN/,/^$/p' "$w/reader.conf"; } > "$B/SynoBootLoader.conf"; off
-refused "first entry" install && ok "DEBIAN not first"
-on; cp "$w/box.conf" "$B/SynoBootLoader.conf"; mkdir -p "$w/m/EFI/ds1812"; echo x > "$w/m/EFI/ds1812/mtrrfix.efi"; off
-refused "already exists" install && ok "leftover chain file"
+sed 's/^default 0$/default 1/' "$w/reader.conf" > "$w/bad"; set_menu "$w/bad"
+refused "default 0" install && ok "default other than 0" || ko "default 1"
+sed 's/ttyS0,115200n8$/ttyS0,115200n8 memmap=512M$0x40000000/' "$w/reader.conf" > "$w/bad"; set_menu "$w/bad"
+refused "memmap other than" install && ok "another memmap" || ko "another memmap"
+sed 's/ttyS0,115200n8$/ttyS0,115200n8 memmap=1G$0x400000000/' "$w/reader.conf" > "$w/bad"; set_menu "$w/bad"
+refused "memmap other than" install && ok "a memmap that only starts like ours" || ko "memmap prefix"
+{ sed -n '1,6p' "$w/reader.conf"; sed -n '/^title SYNOLOGY_1/,$p' "$w/reader.conf"; echo; sed -n '/^title DEBIAN/,/^$/p' "$w/reader.conf"; } > "$w/bad"; set_menu "$w/bad"
+refused "first entry" install && ok "DEBIAN not first" || ko "DEBIAN not first"
+for t in $'\ttitle SYNOLOGY_1' $'title\tSYNOLOGY_1' 'title=SYNOLOGY_1' ' title SYNOLOGY_1'; do
+    sed "s/^title SYNOLOGY_1\$/$t/" "$w/reader.conf" > "$w/bad"; set_menu "$w/bad"
+    refused "entries must start with" install && ok "title line $(printf %q "$t") refused" || ko "title $(printf %q "$t")"
+done
+sed 's/^default 0$/ default 0/' "$w/reader.conf" > "$w/bad"; set_menu "$w/bad"
+refused "default" install && ok "indented default refused" || ko "indented default"
+set_menu "$w/box.conf"; on; mkdir -p "$w/m/EFI/ds1812"; echo x > "$w/m/EFI/ds1812/mtrrfix.efi"; off
+refused "already exists" install && ok "leftover chain file" || ko "leftover"
 on; rm -rf "$w/m/EFI/ds1812"; off
+mf install; on; printf '\ntitle AFTER\n\troot (hd0,1)\n' >> "$B/SynoBootLoader.conf"; off
+refused "not the last entry" arm && refused "not the last entry" remove && ok "chain entry no longer last: refused" || ko "chain not last"
+on; cp "$B/SynoBootLoader.conf.before-chain" "$B/SynoBootLoader.conf"; rm -rf "$w/m/EFI/ds1812" "$B"/Debian* "$B/SynoBootLoader.default" "$B/SynoBootLoader.conf.before-chain"; off
 
 echo "== 4. damaged FAT on partition 1: nothing written"
 fat_flip() { python3 - "${lo}p1" <<'EOF'

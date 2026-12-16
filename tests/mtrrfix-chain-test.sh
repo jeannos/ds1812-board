@@ -77,6 +77,8 @@ chain_cycle() {
     [ "$(grep -c '^title ' "$B/SynoBootLoader.conf")" = $((n + 1)) ] && [ "$(sed -n '$p' "$B/SynoBootLoader.conf")" = $'\tchainloader /EFI/ds1812/mtrrfix.efi' ] \
         && ok "chain appended as entry $n" || ko "chain entry"
     grep -qx 'default saved' "$B/SynoBootLoader.conf" && [ "$(cat "$B/SynoBootLoader.default")" = 0 ] && ok "test mode, disarmed" || ko "disarmed"
+    fb=$(grep '^fallback' "$menu" || true)
+    [ "$(grep '^fallback' "$B/SynoBootLoader.conf")" = "fallback 0${fb#fallback}" ] && ok "fallback 0 first ($(grep '^fallback' "$B/SynoBootLoader.conf"))" || ko "fallback"
     cmp -s "$menu" "$B/SynoBootLoader.conf.before-chain" && ok "menu kept as .before-chain" || ko "before-chain"
     [[ $(kline "$B/DebianSafe.conf") == *" $M" ]] && [[ $(kline "$B/DebianBoot.conf") != *memmap=* ]] && ok "memmap in DebianSafe only" || ko "memmaps"
     [ "$(diff "$menu" "$B/DebianSafe.conf" | grep -c '^>' || true)" -le 1 ] && [ "$(diff "$menu" "$B/DebianBoot.conf" | grep -c '^>' || true)" -le 1 ] \
@@ -97,10 +99,10 @@ chain_cycle() {
     expect "permanent: every boot" permanent && on && grep -qx "default $n" "$B/SynoBootLoader.conf" && [ ! -e "$B/SynoBootLoader.default" ] \
         && [ ! -e "$w/m/EFI/ds1812/armed.sha256" ] && off && ok "permanent: default $n, no .default, marker used up" || ko "permanent"
     expect "PERMANENT" status && expect "same as the packaged" status && expect "files:    complete" status && ok "status permanent" || ko "status permanent"
-    refused "permanent mode" arm && ok "arm refused when permanent" || ko "arm permanent"
+    refused "not in test mode" arm && ok "arm refused when permanent" || ko "arm permanent"
     expect "already has the packaged" update && ok "update: nothing to do" || ko "update same"
     cp "$efi" "$w/new.efi"; printf 'x' >> "$w/new.efi"
-    DS1812_MTRRFIX_EFI=$w/new.efi refused "test mode first" update && ok "update refused when permanent" || ko "update permanent"
+    DS1812_MTRRFIX_EFI=$w/new.efi refused "in test mode, disarmed" update && ok "update refused when permanent" || ko "update permanent"
     expect "test mode, disarmed" test && on && grep -qx 'default saved' "$B/SynoBootLoader.conf" && [ "$(cat "$B/SynoBootLoader.default")" = 0 ] && off \
         && ok "back to test mode" || ko "test"
     mf arm; test_boot   # a test boot of the OLD program
@@ -151,6 +153,57 @@ on; rm -rf "$w/m/EFI/ds1812"; off
 mf install; on; printf '\ntitle AFTER\n\troot (hd0,1)\n' >> "$B/SynoBootLoader.conf"; off
 refused "not the last entry" arm && refused "not the last entry" remove && ok "chain entry no longer last: refused" || ko "chain not last"
 on; cp "$B/SynoBootLoader.conf.before-chain" "$B/SynoBootLoader.conf"; rm -rf "$w/m/EFI/ds1812" "$B"/Debian* "$B/SynoBootLoader.default" "$B/SynoBootLoader.conf.before-chain"; off
+
+echo "== 3b. GRUB entry counting, savedefault, menu-level lines"
+sed 's/^title SYNOLOGY_1$/title ----\ntitle SYNOLOGY_1/' "$w/reader.conf" > "$w/bad"; set_menu "$w/bad"
+refused "GRUB would not count it" install && ok "title with no command refused" || ko "empty title"
+sed 's/ttyS0,115200n8$/ttyS0,115200n8 \\/' "$w/reader.conf" > "$w/bad"; set_menu "$w/bad"
+refused "backslash" install && ok "line continuation refused" || ko "backslash"
+sed 's|^\tinitrd /rd.gz$|\tinitrd /rd.gz\n\tsavedefault|' "$w/reader.conf" > "$w/bad"; set_menu "$w/bad"
+refused "savedefault" install && ok "savedefault refused" || ko "savedefault"
+printf '\nfallback 0\n' | cat "$w/reader.conf" - > "$w/bad"; set_menu "$w/bad"
+refused "before the first entry" install && ok "fallback inside an entry refused" || ko "fallback in entry"
+
+echo "== 3c. modes the menu can drift into"
+set_menu "$w/reader.conf"; mf install
+on; printf 1 > "$B/SynoBootLoader.default"; off
+expect "SynoBootLoader.default says 1" status && ok "status: .default holds another entry" || ko "saved-other status"
+refused "never tried" permanent && ok "permanent refused" || ko "saved-other permanent"
+expect "disarmed" disarm && expect "test mode, disarmed" status && ok "disarm clears it" || ko "saved-other disarm"
+mf arm; test_boot; mf permanent
+on; awk '/^title DEBIAN-MTRRFIX$/{ print "title DEBIAN-PREV\n\troot (hd0,1)\n\tkernel /debian/prev/vmlinuz root=X ro\n" } 1' "$B/SynoBootLoader.conf" > "$w/x"; cp "$w/x" "$B/SynoBootLoader.conf"; off
+expect "entry inserted" status && ok "status: entry inserted before the chain in permanent mode" || ko "stray status"
+refused "not the chain" refresh && refused "not in test mode" arm && ok "refresh and arm refused" || ko "stray refusals"
+expect "test mode, disarmed" test && on && grep -qx 'default saved' "$B/SynoBootLoader.conf" && off && ok "test recovers it" || ko "stray test"
+expect "rebuilt" refresh && on && grep -q DEBIAN-PREV "$B/DebianSafe.conf" && off && ok "refresh: the inserted entry reaches the chain's menus" || ko "stray refresh"
+expect "armed" arm && ok "then arm works (chain = entry 4)" && on && [ "$(cat "$B/SynoBootLoader.default")" = 4 ] && off || ko "stray arm"
+mf disarm; mf remove
+
+echo "== 3d. a chain written before 0.6.0 (flash-chain.sh: no fallback line), permanent"
+set_menu "$w/box.conf"; mf install; mf arm; test_boot; mf permanent
+on; sed -i '/^fallback 0$/d' "$B/SynoBootLoader.conf"; off
+expect "PERMANENT" status && expect "no 'fallback 0'" status && expect "files:    complete" status && ok "legacy chain read, flagged" || ko "legacy status"
+expect "still permanent" refresh && on && grep -qx 'fallback 0' "$B/SynoBootLoader.conf" && grep -qx 'default 2' "$B/SynoBootLoader.conf" && off \
+    && ok "refresh adds fallback 0, stays permanent" || ko "legacy refresh"
+expect "menu is back" remove && on && cmp -s "$w/box.conf" "$B/SynoBootLoader.conf" && off && ok "remove: byte for byte" || ko "legacy remove"
+
+echo "== 3e. arm checks the whole program, not only its first bytes"
+mf install; on; head -c 4096 "$efi" > "$w/m/EFI/ds1812/mtrrfix.efi"; off
+refused "differs from the packaged" arm && ok "damaged program refused" || ko "damaged program"
+mf update; expect "armed" arm && ok "after update, arm works" || ko "arm after update"; mf disarm; mf remove
+
+echo "== 3f. an install that stopped half-way: remove cleans up, install works again"
+on; mkdir -p "$w/m/EFI/ds1812"; cp "$efi" "$w/m/EFI/ds1812/mtrrfix.efi"; cp "$B/SynoBootLoader.efi" "$B/DebianBoot.efi"; cp "$B/SynoBootLoader.conf" "$B/SynoBootLoader.conf.before-chain"; off
+refused "already exists" install && ok "install refused on leftovers" || ko "leftover install"
+expect "left from an earlier chain" status && ok "status lists the leftovers" || ko "leftover status"
+expect "menu is back" remove && on && [ ! -e "$w/m/EFI/ds1812" ] && [ ! -e "$B/DebianBoot.efi" ] && cmp -s "$w/box.conf" "$B/SynoBootLoader.conf" && off \
+    && ok "remove cleans the leftovers, menu untouched" || ko "leftover remove"
+expect "installed in test mode" install && mf remove && ok "install works again" || ko "reinstall"
+
+echo "== 3g. partition 1 mounted elsewhere: refused"
+mount -o ro "${lo}p1" "$w/m"
+refused "unmount it first" install && refused "unmount it first" status && ok "refused while mounted elsewhere" || ko "mounted elsewhere"
+umount "$w/m"
 
 echo "== 4. damaged FAT on partition 1: nothing written"
 fat_flip() { python3 - "${lo}p1" <<'EOF'

@@ -9,8 +9,10 @@ ds1812-board (0.6.0-1~debian13) trixie; urgency=medium
     test mode (one boot, disarmed first) before permanent mode (nothing
     written at boot), which needs a test boot of that very program that
     applied the fix. The chain's two menus are derived from
-    SynoBootLoader.conf and checked against it. Never run by the package
-    itself.
+    SynoBootLoader.conf and checked against it. The menu with the chain
+    says 'fallback 0' first, so a damaged mtrrfix.efi gives the usual boot.
+    Menus GRUB 0.97 might count differently are refused. Never run by the
+    package itself.
   * mtrrfix.efi in /usr/lib/ds1812-board, built from efi/ (gnu-efi,
     reproducible).
   * tests/mtrrfix-chain-test.sh (loop copy of a flash image) and

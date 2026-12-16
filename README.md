@@ -94,10 +94,18 @@ test mode before it becomes permanent: `test`, `update`, `arm`, reboot, `status`
 `permanent`.
 
 The chain's two menus are derived from `SynoBootLoader.conf` (the same menu, with and without
-`memmap` on `DEBIAN`). After editing that menu, run `ds1812-mtrrfix refresh`: until then
-`status` reports the difference and `arm` and `permanent` refuse. The tool refuses menus it
-might read differently from GRUB (indented or `title=` lines, `DEBIAN` not first, another
-`memmap`).
+`memmap` on `DEBIAN`). To edit that menu: `ds1812-mtrrfix test`, edit it (new entries go
+**before** the `DEBIAN-MTRRFIX` entry, which stays last), `ds1812-mtrrfix refresh`, then
+`arm`, reboot, `permanent`. Until `refresh`, `status` reports the difference and `arm` and
+`permanent` refuse. The tool refuses menus it might read differently from GRUB 0.97: indented,
+tab or `title=` entries, an entry without a `root`/`kernel`/`chainloader` line (GRUB does not
+count it), lines ending in a backslash, `savedefault`, `DEBIAN` not first, another `memmap`.
+
+The menu with the chain says `fallback 0` first: if the loader cannot start a damaged
+`mtrrfix.efi`, it boots `DEBIAN` instead of waiting at "Press any key". A **missing** file is
+different: Synology's loader then retries and resets forever. `arm` checks the program read
+back from the device, and the monitoring should alert when a chain file disappears (the
+`status` line `files:`).
 
 `/EFI/ds1812/mtrrfix.txt` on partition 1 is the program's report (in test mode, or when the
 fix could not be applied). The source is in `efi/` (gnu-efi); `tests/mtrrfix-chain-test.sh`

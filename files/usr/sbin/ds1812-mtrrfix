@@ -93,6 +93,9 @@ else
         problems=$(fat_problems "$PART")
         [ -z "$problems" ] || die "fsck.fat -n $PART reports: $(echo "$problems" | tr '\n' ' ')- check the flash by hand: nothing written"
     fi
+    # a mount elsewhere shares the superblock: our ro/rw switches and read-backs would not be ours
+    others=$(findmnt -rn -S "$PART" -o TARGET || true)
+    [ -z "$others" ] || die "$PART is mounted at $(echo "$others" | tr '\n' ' ')- unmount it first"
     mkdir -p "$MNT"
     blockdev --flushbufs "$PART"
     mount -o ro "$PART" "$MNT"
@@ -110,11 +113,16 @@ BEFORE=$B/SynoBootLoader.conf.before-chain
 # The menu, read by one helper. It writes into $w:
 #   base       the menu without the chain ('default 0'): what remove puts back
 #   safe/boot  DebianSafe.conf / DebianBoot.conf derived from it
-#   test/perm  the menu with the chain, in test mode ('default saved') / permanent ('default N')
-# and prints "installed N" or "absent N" (N: the chain's entry number, GRUB counts from 0).
-# It refuses a menu whose entries it might count differently from GRUB 0.97 (which also
-# reads indented or tab-separated "title" lines), a DEBIAN entry not first, a memmap other
-# than ours, a chain entry not in the form install wrote.
+#   test/perm  the menu with the chain, in test mode ('default saved') / permanent ('default N'),
+#              both with 'fallback 0' first: if GRUB cannot start mtrrfix.efi (damaged file),
+#              it boots DEBIAN instead of stopping at "Press any key" (a MISSING file makes
+#              Synology's loader retry and reset forever: complete() is checked before arm)
+# and prints "installed N F" or "absent N F" (N: the chain's entry number, GRUB counts from
+# 0; F: fallback0, or legacy for a chain written without it).
+# It refuses a menu GRUB 0.97 might read differently: entries are counted only when a known
+# command follows their title (stage2.c), lines ending in a backslash are joined, "title" may
+# be indented or followed by a tab or "=". Also: DEBIAN not first, a memmap other than ours,
+# savedefault (it would rewrite SynoBootLoader.default), a chain entry not as install wrote it.
 cat > "$w/menu.py" <<'PY'
 import re, sys
 MEMMAP = "memmap=1G$0x40000000"
@@ -123,13 +131,29 @@ def fail(msg):
     sys.stderr.write("ds1812-mtrrfix: " + msg + "\n"); sys.exit(1)
 conf, out = sys.argv[1], sys.argv[2]
 text = open(conf, newline="").read()
+KNOWN = ("root", "rootnoverify", "kernel", "initrd", "chainloader")
+entries, in_entry = [], False   # per entry: has a known command
 for l in text.split("\n"):
+    word = (l.split() or [""])[0]
+    if l.endswith("\\"):
+        fail("menu line %r ends in a backslash (GRUB joins it with the next): not handled" % l)
     if re.match(r"[ \t]*title([ \t=]|$)", l) and not re.match(r"title [^ \t]", l):
         fail("menu line %r: entries must start with 'title NAME' at the start of the line" % l)
-    if re.match(r"[ \t]*default([ \t=]|$)", l) and not re.fullmatch(r"default (saved|[0-9]+)", l):
-        fail("menu line %r: not a 'default N' or 'default saved' line" % l)
+    if re.match(r"[ \t]*(default|fallback)([ \t=]|$)", l):
+        if in_entry or not re.fullmatch(r"default (saved|[0-9]+)|fallback( [0-9]+)+", l):
+            fail("menu line %r: 'default'/'fallback' must be plain lines before the first entry" % l)
+    if word == "savedefault":
+        fail("the menu uses savedefault: it would rewrite SynoBootLoader.default; remove it first")
+    if l.startswith("title "):
+        entries.append(False); in_entry = True
+    elif in_entry and word in KNOWN:
+        entries[-1] = True
+if not all(entries):
+    fail("an entry has no root/kernel/chainloader line: GRUB would not count it; check the menu")
 if len([l for l in text.split("\n") if l.startswith("default ")]) != 1:
     fail("the menu must have exactly one 'default' line")
+if len([l for l in text.split("\n") if l.startswith("fallback ")]) > 1:
+    fail("the menu has more than one 'fallback' line")
 titles = [l[6:] for l in text.split("\n") if l.startswith("title ")]
 if titles.count("DEBIAN-MTRRFIX") > 1:
     fail("the menu has the chain entry more than once: check it by hand")
@@ -138,11 +162,22 @@ if "DEBIAN-MTRRFIX" in titles:
         fail("the chain entry is not the last entry in the form install wrote: check the menu by hand")
     state, n = "installed", titles.index("DEBIAN-MTRRFIX")
     base = text[:-len(SUFFIX)]
-    if not re.search(r"^default (saved|%d)$" % n, base, re.M):
-        fail("the menu default is neither 'saved' nor %d (the chain): check it by hand" % n)
+    # any default: after an entry was inserted, "default N" may point elsewhere (status tells)
     base = re.sub(r"^default (saved|[0-9]+)$", "default 0", base, count=1, flags=re.M)
+    # undo 'fallback 0': added alone, or in front of the menu's own list
+    fb = re.search(r"^fallback( [0-9]+)+$", base, re.M)
+    if not fb:
+        fbstate = "legacy"
+    elif fb.group(0) == "fallback 0":
+        fbstate = "fallback0"
+        base = base[:fb.start()] + base[fb.end() + 1:]
+    elif fb.group(0).startswith("fallback 0 "):
+        fbstate = "fallback0"
+        base = base[:fb.start()] + "fallback " + fb.group(0)[len("fallback 0 "):] + base[fb.end():]
+    else:
+        fail("the menu's fallback does not start with 0 (DEBIAN): check it by hand")
 else:
-    state, n = "absent", len(titles)
+    state, n, fbstate = "absent", len(titles), "-"
     base = text
     if not re.search(r"^default 0$", base, re.M):
         fail("the menu must say 'default 0' (the DEBIAN entry)")
@@ -171,11 +206,18 @@ def write(name, s):
 write("base", base)
 write("safe", "\n".join(safe))
 write("boot", "\n".join(boot))
-write("test", re.sub(r"^default 0$", "default saved", base, count=1, flags=re.M) + SUFFIX)
-write("perm", re.sub(r"^default 0$", "default %d" % n, base, count=1, flags=re.M) + SUFFIX)
-print(state, n)
+def chained(default):
+    m = re.sub(r"^default 0$", "default " + default, base, count=1, flags=re.M)
+    if re.search(r"^fallback ", m, re.M):
+        m = re.sub(r"^fallback ", "fallback 0 ", m, count=1, flags=re.M)
+    else:
+        m = re.sub(r"^(default .*)$", "\\1\nfallback 0", m, count=1, flags=re.M)
+    return m + SUFFIX
+write("test", chained("saved"))
+write("perm", chained(str(n)))
+print(state, n, fbstate)
 PY
-read_menu() { local o; o=$(python3 "$w/menu.py" "$CONF" "$w") || exit 1; STATE=${o% *}; N=${o#* }; }
+read_menu() { local o; o=$(python3 "$w/menu.py" "$CONF" "$w") || exit 1; read -r STATE N FB <<<"$o"; }
 read_menu
 
 # Writes: partition 1 is read-only until the first write (a read-write mount sets the FAT
@@ -196,10 +238,19 @@ put_text() { printf '%s' "$1" > "$2.tmp"; sync; mv "$2.tmp" "$2"; }
 sum() { sha256sum < "$1" | cut -d' ' -f1; }
 
 installed() { [ "$STATE" = installed ]; }
-mode() { # permanent | armed | disarmed
-    if cmp -s "$w/perm" "$CONF"; then echo permanent
-    elif [ "$(cat "$DEF" 2>/dev/null)" = "$N" ]; then echo armed
-    else echo disarmed; fi
+# permanent | armed | disarmed | saved-other (SynoBootLoader.default holds another entry) |
+# stray ("default K", K not the chain: an entry was inserted before it)
+mode() {
+    local d v
+    d=$(sed -n 's/^default //p' "$CONF")
+    if [ "$d" = saved ]; then
+        # GRUB reads 0 when the file is missing or unreadable
+        v=$(cat "$DEF" 2>/dev/null || echo 0)
+        if [ "$v" = "$N" ]; then echo armed
+        elif [ "$v" = 0 ]; then echo disarmed
+        else echo saved-other; fi
+    elif [ "$d" = "$N" ]; then echo permanent
+    else echo stray; fi
 }
 # The running system: fix | memmap | neither
 running() {
@@ -223,15 +274,23 @@ complete() {
         || { log "DebianSafe.conf or DebianBoot.conf does not match SynoBootLoader.conf (edited since?): ds1812-mtrrfix refresh"; return 1; }
 }
 
+chain_files() { printf '%s\n' "$BEFORE" "$DEF" "$B/DebianBoot.efi" "$B/DebianBoot.conf" "$B/DebianBoot.default" \
+    "$B/DebianSafe.efi" "$B/DebianSafe.conf" "$B/DebianSafe.default" "$PROG" "$REPORT" "$ARMED"; }
+# arm and permanent need the menu exactly as this version writes it (with 'fallback 0')
+canonical_test() { cmp -s "$w/test" "$CONF" || die "the menu is not in the form this version writes (no 'fallback 0'?): ds1812-mtrrfix refresh"; }
+
 case $cmd in
 status)
     if installed; then
         case $(mode) in
-        permanent) echo "chain:    installed, PERMANENT (default $N): every boot goes through mtrrfix" ;;
-        armed)     echo "chain:    installed, test mode, ARMED: the next boot goes through mtrrfix (entry $N)" ;;
-        disarmed)  echo "chain:    installed, test mode, disarmed: the next boot is the usual DEBIAN entry" ;;
+        permanent)   echo "chain:    installed, PERMANENT (default $N): every boot goes through mtrrfix" ;;
+        armed)       echo "chain:    installed, test mode, ARMED: the next boot goes through mtrrfix (entry $N)" ;;
+        disarmed)    echo "chain:    installed, test mode, disarmed: the next boot is the usual DEBIAN entry" ;;
+        saved-other) echo "chain:    installed, test mode, but SynoBootLoader.default says $(cat "$DEF"): the next boot is THAT entry (ds1812-mtrrfix disarm)" ;;
+        stray)       echo "chain:    installed, but the menu says '$(grep '^default ' "$CONF")' and the chain is entry $N (entry inserted?): ds1812-mtrrfix test" ;;
         esac
         if c=$(complete 2>&1); then echo "files:    complete"; else echo "files:    INCOMPLETE: ${c#ds1812-mtrrfix: }"; fi
+        [ "$FB" != legacy ] || echo "menu:     no 'fallback 0' (chain written before 0.6.0): a damaged mtrrfix.efi would stop at 'Press any key' (ds1812-mtrrfix refresh)"
         if [ ! -f "$EFI" ]; then echo "program:  packaged copy $EFI not found"
         elif cmp -s "$EFI" "$PROG"; then echo "program:  same as the packaged one"
         else echo "program:  DIFFERS from the packaged one (ds1812-mtrrfix test; update; arm; reboot)"; fi
@@ -241,6 +300,8 @@ status)
         fi
     else
         echo "chain:    not installed (ds1812-mtrrfix install)"
+        left=$(chain_files | while read -r f; do [ ! -e "$f" ] || echo "${f#"$P1"/}"; done)
+        [ -z "$left" ] || echo "files:    left from an earlier chain: $(echo "$left" | tr '\n' ' ')(ds1812-mtrrfix remove)"
     fi
     if [ -f "$REPORT" ]; then
         echo "report:   ${REPORT#"$P1"/} (written in test mode, or when the fix could not be applied):"
@@ -259,9 +320,9 @@ status)
 install)
     installed && die "the chain is already installed (ds1812-mtrrfix status)"
     [ -s "$EFI" ] || die "$EFI not found"
-    for f in "$BEFORE" "$B/DebianBoot.efi" "$B/DebianSafe.efi" "$B/DebianBoot.conf" "$B/DebianSafe.conf" "$PROG"; do
-        [ ! -e "$f" ] || die "${f#"$P1"/} already exists: an earlier chain was not removed cleanly; check by hand"
-    done
+    while read -r f; do
+        [ ! -e "$f" ] || die "${f#"$P1"/} already exists: an earlier chain was not removed cleanly (ds1812-mtrrfix remove)"
+    done < <(chain_files)
     loader=$(stat -c %s "$B/SynoBootLoader.efi")
     free=$(( $(stat -f -c '%a * %S' "$P1") ))
     need=$(( 2 * loader + $(stat -c %s "$EFI") + 65536 + 262144 ))
@@ -274,7 +335,6 @@ install)
     cp "$B/SynoBootLoader.efi" "$B/DebianSafe.efi"
     mkdir -p "$P1/EFI/ds1812"
     cp "$EFI" "$PROG"
-    rm -f "$ARMED" "$REPORT"
     reread
     cmp -s "$CONF" "$BEFORE" && cmp -s "$EFI" "$PROG" || die "read-back differs: run ds1812-mtrrfix remove"
     complete || die "run ds1812-mtrrfix remove"
@@ -292,16 +352,20 @@ install)
     ;;
 arm)
     installed || die "the chain is not installed"
-    [ "$(mode)" != permanent ] || die "permanent mode: every boot already goes through the chain (ds1812-mtrrfix test first)"
+    case $(mode) in disarmed|armed|saved-other) ;; *) die "not in test mode (ds1812-mtrrfix test first)" ;; esac
+    canonical_test
     complete || die "not armed"
+    # the program tried is the packaged one, as read from the device (not only its first bytes)
+    cmp -s "$EFI" "$PROG" || die "mtrrfix.efi on the flash differs from the packaged one: ds1812-mtrrfix update"
     # what permanent will ask for: a report of a test boot of THIS program, written after now
     rw; rm -f "$REPORT"; put_text "$(sum "$PROG")" "$ARMED"; put_text "$N" "$DEF"; reread
-    [ "$(cat "$DEF")" = "$N" ] && [ ! -e "$REPORT" ] && [ "$(cat "$ARMED")" = "$(sum "$PROG")" ] || die "read-back differs"
+    [ "$(cat "$DEF")" = "$N" ] && [ ! -e "$REPORT" ] && [ "$(cat "$ARMED")" = "$(sum "$PROG")" ] && cmp -s "$EFI" "$PROG" \
+        || die "read-back differs: ds1812-mtrrfix disarm, then check the flash"
     log "armed: the next boot goes through mtrrfix, the one after is the usual one"
     ;;
 disarm)
     installed || die "the chain is not installed"
-    [ "$(mode)" != permanent ] || die "permanent mode (ds1812-mtrrfix test first)"
+    case $(mode) in disarmed|armed|saved-other) ;; *) die "not in test mode (ds1812-mtrrfix test first)" ;; esac
     rw; put_text 0 "$DEF"; reread
     [ "$(cat "$DEF")" = 0 ] || die "read-back of ${DEF#"$P1"/} differs"
     log "disarmed: the next boot is the usual DEBIAN entry"
@@ -313,7 +377,12 @@ permanent)
     # proof that this very program booted this box in test mode and applied the fix
     [ -f "$ARMED" ] && [ "$(cat "$ARMED")" = "$(sum "$PROG")" ] \
         || die "this mtrrfix.efi was never tried: ds1812-mtrrfix arm, reboot, then permanent"
-    [ "$(mode)" = disarmed ] || die "still armed: reboot first (the test boot disarms)"
+    case $(mode) in
+    disarmed) ;;
+    armed) die "still armed: reboot first (the test boot disarms)" ;;
+    *) die "not in test mode (ds1812-mtrrfix status)" ;;
+    esac
+    canonical_test
     [ -f "$REPORT" ] || die "no report of a test boot since arm: reboot through the chain first"
     for l in "test mode, disarm ok" "applied: registers 1 and 6 read back as option B" "next: DebianBoot (no memmap)"; do
         grep -qxF "$l" "$REPORT" || die "the test boot did not apply the fix (report lacks '$l'): see ds1812-mtrrfix status"
@@ -322,12 +391,12 @@ permanent)
         [ "$(running)" = fix ] || die "the running system does not have the fix (ds1812-mtrrfix status): not made permanent"
     fi
     rw; put "$w/perm" "$CONF"; rm -f "$DEF" "$ARMED"; reread
-    [ "$(mode)" = permanent ] && [ ! -e "$DEF" ] || die "read-back of the menu differs: check it by hand"
+    cmp -s "$w/perm" "$CONF" && [ ! -e "$DEF" ] || die "read-back of the menu differs: check it by hand"
     log "permanent: every boot goes through mtrrfix (entry $N)"
     ;;
 test)
     installed || die "the chain is not installed"
-    [ "$(mode)" = permanent ] || die "not in permanent mode"
+    case $(mode) in permanent|stray) ;; *) die "already in test mode" ;; esac
     # the entry file before the menu: "default saved" with no file would boot entry 0 anyway
     rw; put_text 0 "$DEF"; put "$w/test" "$CONF"; reread
     [ "$(mode)" = disarmed ] && cmp -s "$w/test" "$CONF" || die "read-back of the menu differs: check it by hand"
@@ -337,30 +406,43 @@ update)
     installed || die "the chain is not installed (ds1812-mtrrfix install)"
     [ -s "$EFI" ] || die "$EFI not found"
     if cmp -s "$EFI" "$PROG"; then log "the flash already has the packaged mtrrfix.efi"; exit 0; fi
-    [ "$(mode)" != permanent ] || die "permanent mode: a new program is tried in test mode first (ds1812-mtrrfix test)"
+    case $(mode) in disarmed|saved-other) ;; *) die "a new program is copied in test mode, disarmed (ds1812-mtrrfix test / disarm)" ;; esac
     rw; rm -f "$ARMED"; put "$EFI" "$PROG"; reread
     cmp -s "$EFI" "$PROG" || die "read-back of mtrrfix.efi differs: run ds1812-mtrrfix update again"
     log "mtrrfix.efi updated. Next: ds1812-mtrrfix arm; reboot; ds1812-mtrrfix status; ds1812-mtrrfix permanent"
     ;;
 refresh)
+    # rebuild the chain's menus from SynoBootLoader.conf, and the menu itself in the form this
+    # version writes (adds 'fallback 0' to a chain written before 0.6.0); the mode is kept
     installed || die "the chain is not installed"
-    if cmp -s "$w/safe" "$B/DebianSafe.conf" && cmp -s "$w/boot" "$B/DebianBoot.conf"; then
-        log "DebianSafe.conf and DebianBoot.conf already match the menu"; exit 0
+    m=$(mode)
+    case $m in
+    permanent) want=$w/perm ;;
+    disarmed|armed|saved-other) want=$w/test ;;
+    *) die "the menu default is not the chain (entry inserted?): ds1812-mtrrfix test first" ;;
+    esac
+    if cmp -s "$w/safe" "$B/DebianSafe.conf" && cmp -s "$w/boot" "$B/DebianBoot.conf" && cmp -s "$want" "$CONF"; then
+        log "the chain's menus already match SynoBootLoader.conf"; exit 0
     fi
-    rw; put "$w/safe" "$B/DebianSafe.conf"; put "$w/boot" "$B/DebianBoot.conf"; reread
-    cmp -s "$w/safe" "$B/DebianSafe.conf" && cmp -s "$w/boot" "$B/DebianBoot.conf" || die "read-back differs: run refresh again"
-    log "DebianSafe.conf and DebianBoot.conf rebuilt from SynoBootLoader.conf"
-    [ "$(mode)" != permanent ] || log "permanent mode: the next boot uses them; consider a test boot (test; arm; reboot; permanent)"
+    rw; put "$w/safe" "$B/DebianSafe.conf"; put "$w/boot" "$B/DebianBoot.conf"; put "$want" "$CONF"; reread
+    cmp -s "$w/safe" "$B/DebianSafe.conf" && cmp -s "$w/boot" "$B/DebianBoot.conf" && cmp -s "$want" "$CONF" \
+        || die "read-back differs: run refresh again"
+    log "DebianSafe.conf, DebianBoot.conf and the menu rebuilt from SynoBootLoader.conf (still $m)"
+    [ "$m" != permanent ] || log "permanent mode: the next boot uses them; consider a test boot (test; arm; reboot; permanent)"
     ;;
 remove)
-    installed || die "the chain is not installed"
+    if installed; then
+        rw
+        put "$w/base" "$CONF"
+        reread
+        cmp -s "$w/base" "$CONF" || die "read-back of the menu differs: check it by hand (copy in ${BEFORE#"$P1"/})"
+    else
+        # an install or remove that stopped half-way: the menu has no chain, only files are left
+        left=$(chain_files | while read -r f; do [ ! -e "$f" ] || echo "$f"; done)
+        [ -n "$left" ] || die "the chain is not installed"
+    fi
     rw
-    put "$w/base" "$CONF"
-    reread
-    cmp -s "$w/base" "$CONF" || die "read-back of the menu differs: check it by hand (copy in ${BEFORE#"$P1"/})"
-    rw
-    rm -f "$BEFORE" "$DEF" "$B/DebianBoot.efi" "$B/DebianBoot.conf" "$B/DebianBoot.default" \
-          "$B/DebianSafe.efi" "$B/DebianSafe.conf" "$B/DebianSafe.default" "$PROG" "$REPORT" "$ARMED"
+    chain_files | while read -r f; do rm -f "$f"; done
     rmdir "$P1/EFI/ds1812" 2>/dev/null || true
     sync
     log "removed: the menu is back without the chain"

@@ -63,7 +63,7 @@ boot() {
         -drive if=pflash,format=raw,file="$w/vars.fd" -drive format=raw,file="$w/flash.img",if=ide -net none \
         > "$w/$1.log" 2>&1 || true
     tr -d '\033' < "$w/$1.log" | sed 's/\[[0-9;]*[A-Za-z]//g' | tr -s '\r\n' '\n' \
-        | grep -aE "Booting '|mtrrfix:|mtrrbreak:|Command line:" > "$w/last.txt" || true
+        | grep -aE "Booting '|mtrrfix:|mtrrbreak:|Command line:|Error [0-9]+:|Press any key" > "$w/last.txt" || true
 }
 saw() { grep -qaE -- "$1" "$w/last.txt"; }
 kernel_memmap() { grep -a "Command line:" "$w/last.txt" | grep -qaF 'memmap=1G$0x40000000'; }
@@ -102,4 +102,8 @@ PROGRAM=$E/mtrrfix-testhang.efi prep 1 armed; boot T3 1 40
 saw "TEST_HANG" && ! booted_kernel && ok "hung" || ko "T3 hang"
 boot T3b 1
 ! saw "mtrrfix:" && booted_kernel && ok "power cycle: usual DEBIAN entry, no chain" || ko "T3 power cycle"
+echo "== F test mode, armed, mtrrfix.efi damaged (loader refuses it): 'fallback 0' boots DEBIAN"
+prep 1 armed; on; head -c 4096 "$E/mtrrfix.efi" > "$w/m/EFI/ds1812/mtrrfix.efi"; off; boot F 1
+# (with the menu shown, its redraw can hide the "Booting" line: the error, then a kernel)
+saw "Error [0-9]+:" && booted_kernel && ! saw "mtrrfix:" && ! saw "Press any key" && ok "fell back to DEBIAN, no 'Press any key'" || ko "F fallback"
 echo "ALL PASSED ($menu)"

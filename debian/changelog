@@ -6,15 +6,20 @@ ds1812-board (0.5.1-1~debian13) trixie; urgency=medium
     verified when they are byte for byte a kernel of /boot). Only a verified
     copy is moved to /debian/prev, so prev keeps the last kernel known good.
     Before, a run after a failed final check moved the bad copy over it.
+    When neither copy is verified, the current one still goes to prev
+    (without SHA256SUMS) rather than being overwritten.
   * ds1812-flash-kernel: when the files are right and only VERSION or
     SHA256SUMS is missing, they are written without copying anything.
   * ds1812-flash-kernel: temporary files left by an interrupted run are
     removed (and counted as free space by --dry-run). Before, they were
     counted as used and every later update failed for lack of space.
   * ds1812-flash-kernel: runs are serialised by a lock
-    (/run/lock/ds1812-flash-kernel.lock, 15 min wait), and nothing is
-    written when fsck.fat -n reports a damaged FAT. Depends on dosfstools.
-  * tests/flash-kernel-test.sh: 11 cases on a loop copy of a flash image
+    (/run/ds1812-flash-kernel.lock, 15 min wait), and nothing is written
+    when fsck.fat -n reports a damaged FAT. Depends on dosfstools.
+  * ds1812-flash-kernel: partition 2 is mounted read-only and switched to
+    read-write only to write: a run with nothing to do no longer sets the
+    FAT dirty bit. The device cache is flushed before the checks.
+  * tests/flash-kernel-test.sh: 13 cases on a loop copy of a flash image
     (root).
 
  -- Jean Lubatti <jean@lubatti.eu>  Wed, 16 Dec 2026 08:37:22 +0100

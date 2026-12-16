@@ -17,7 +17,9 @@ sed -e "s|^dev=\$(find_flash).*|dev=$lo|" -e 's|\${dev}\([12]\)|${dev}p\1|g' \
     -e "s|^MNT=.*|MNT=$w/run|" -e "s|^LOCK=.*|LOCK=$w/lock|" \
     "${SCRIPT:-$here/files/usr/sbin/ds1812-flash-kernel}" > "$w/fk"
 # run, keep the output (grep -q on a pipe would kill the script under test with SIGPIPE)
-fko() { out=$(bash "$w/fk" "$@" 2>&1) && rc=0 || rc=$?; echo "$out"; return $rc; }
+mkdir -p "$w/bin"; printf '#!/bin/sh\necho "$*" >> %s/mount.log\nexec /usr/bin/mount "$@"\n' "$w" > "$w/bin/mount"
+chmod 755 "$w/bin/mount"
+fko() { out=$(PATH="$w/bin:$PATH" bash "$w/fk" "$@" 2>&1) && rc=0 || rc=$?; echo "$out"; return $rc; }
 fk() { fko >/dev/null; }
 # expect PATTERN [ARGS]: one run whose output contains PATTERN (never grep -q on a pipe here)
 expect() { local pat=$1 o; shift; o=$(fko "$@" || true); grep -q -- "$pat" <<<"$o"; }
@@ -109,6 +111,20 @@ echo "== 10. lock: a second run waits for the first"
 flock "$w/lock" sleep 4 & sleep 0.5
 t0=$SECONDS; fk; [ $(( SECONDS - t0 )) -ge 3 ] && ok "waited for the lock" || ko "did not wait"; wait
 
-echo "== 11. in sync at the end"
+echo "== 11. a run with nothing to do never mounts read-write (rw sets the FAT dirty bit)"
+fk; : > "$w/mount.log"
+expect "nothing to do" && ok "in sync" || ko "in sync"
+grep -q -- "-o ro" "$w/mount.log" || ko "mount wrapper saw nothing"
+grep -q "rw" "$w/mount.log" && ko "mounted rw: $(cat "$w/mount.log")" || ok "read-only mounts only"
+
+echo "== 12. neither copy verified (no prev/, /boot regenerated): current goes to prev/ unverified"
+on; rm -rf "$D/prev"; rm -f "$D/SHA256SUMS"; cur_sum=$(sum "$D/initrd.img"); off
+newinitrd 15500000
+expect "goes to prev/ unverified" && ok "detected" || ko "detect"
+on; [ "$(sum "$D/prev/initrd.img")" = "$cur_sum" ] && ok "running copy kept in prev/" || ko "lost"
+[ ! -f "$D/prev/SHA256SUMS" ] && ok "prev/ not claimed as verified" || ko "prev/ claimed verified"
+(cd "$D" && sha256sum --quiet -c SHA256SUMS) && ok "new copy verified" || ko "new copy"; off
+
+echo "== 13. in sync at the end"
 expect "nothing to do" && ok "in sync" || ko "final"
 echo "ALL PASSED"

@@ -19,16 +19,18 @@
 # done only after they were read back right from the device (copies written before
 # 0.5.1 have no SHA256SUMS: they count as verified when they are byte for byte a kernel
 # of /boot). Only a verified copy is moved to prev/, so prev/ keeps the last kernel known
-# good, whatever happened to an update. Runs are serialised by a lock; the FAT is checked
-# (fsck.fat -n) before anything is written; temporary files of an interrupted run are
-# removed.
+# good, whatever happened to an update. When neither copy is verified, the current one
+# still goes to prev/ (without SHA256SUMS) rather than being lost. Runs are serialised by a
+# lock; the FAT is checked (fsck.fat -n) before anything is written; partition 2 is mounted
+# read-only and switched to read-write only to write (a read-write mount sets the FAT dirty
+# bit); temporary files of an interrupted run are removed.
 set -eEuo pipefail
 
 DRY=0
 case "${1:-}" in --dry-run) DRY=1 ;; esac
 
 MNT=/run/ds1812-flash
-LOCK=/run/lock/ds1812-flash-kernel.lock
+LOCK=/run/ds1812-flash-kernel.lock   # /run: root only (/run/lock is world-writable)
 log() { echo "ds1812-flash-kernel: $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
@@ -107,22 +109,24 @@ write_markers() {
 
 cleanup() {
     # a failed update leaves no temporary file behind (they would count as used space)
-    if [ "$DRY" = 0 ] && [ -n "${D:-}" ] && mountpoint -q "$MNT/p2"; then
+    if [ "$DRY" = 0 ] && [ -n "${D:-}" ] && findmnt -no OPTIONS "$MNT/p2" 2>/dev/null | grep -qE '(^|,)rw(,|$)'; then
         rm -f "$D"/*.tmp "$D"/prev/*.tmp 2>/dev/null || true
     fi
     mountpoint -q "$MNT/p1" && umount "$MNT/p1"; mountpoint -q "$MNT/p2" && umount "$MNT/p2"; true
 }
-trap cleanup EXIT
-
-# one run at a time (unattended-upgrades hooks, update-initramfs by hand, ds1812-board-macs)
+# one run at a time (unattended-upgrades hooks, update-initramfs by hand, ds1812-board-macs);
+# the cleanup trap comes after the lock: a run that gives up must not unmount the other's mounts
 exec 9>"$LOCK"
 flock -w 900 9 || die "another ds1812-flash-kernel run has held the flash for 15 minutes: nothing written"
+trap cleanup EXIT
 
 dev=$(find_flash) || die "boot flash not found (Synology Diskstation USB device): nothing written"
 ver=$(newest_kernel) || die "no kernel with an initrd in /boot"
 log "flash $dev, newest kernel $ver"
 
 mkdir -p "$MNT/p1" "$MNT/p2"
+# read the device, not what the page cache kept of it (metadata included)
+blockdev --flushbufs "${dev}1"; blockdev --flushbufs "${dev}2"
 mount -o ro "${dev}1" "$MNT/p1"
 [ -f "$MNT/p1/EFI/boot/SynoBootLoader.conf" ] || die "${dev}1 has no EFI/boot/SynoBootLoader.conf: not the boot flash?"
 grep -q '^title DEBIAN$' "$MNT/p1/EFI/boot/SynoBootLoader.conf" || die "boot menu has no DEBIAN entry"
@@ -132,8 +136,9 @@ umount "$MNT/p1"
 problems=$(fat_problems "${dev}2")
 [ -z "$problems" ] || die "fsck.fat -n ${dev}2 reports: $(echo "$problems" | tr '\n' ' ')- check the flash by hand: nothing written"
 
-mount -o "$([ $DRY = 1 ] && echo ro || echo rw)" "${dev}2" "$MNT/p2"
+mount -o ro "${dev}2" "$MNT/p2"
 D=$MNT/p2/debian
+rw() { [ $DRY = 0 ] || die "internal: write in a dry run"; mount -o remount,rw "$MNT/p2"; }
 [ -d "$D" ] || die "${dev}2 has no /debian directory"
 
 cur=$(cat "$D/VERSION" 2>/dev/null || echo unknown)
@@ -144,6 +149,7 @@ if cmp -s "/boot/vmlinuz-$ver" "$D/vmlinuz" && cmp -s "/boot/initrd.img-$ver" "$
     fi
     # the files are right (read from the device by this fresh mount), the markers are not
     if [ $DRY = 1 ]; then log "dry run: flash has $ver, would write VERSION and SHA256SUMS"; exit 0; fi
+    rw
     write_markers "$D"
     log "flash already had $ver: VERSION and SHA256SUMS written"
     exit 0
@@ -154,13 +160,19 @@ tmp_left=0
 for f in "$D"/*.tmp "$D"/prev/*.tmp; do
     if [ -f "$f" ]; then tmp_left=$(( tmp_left + $(stat -c %s "$f") )); fi
 done
-[ $DRY = 1 ] || rm -f "$D"/*.tmp "$D"/prev/*.tmp
+if [ $DRY = 0 ]; then rw; rm -f "$D"/*.tmp "$D"/prev/*.tmp; fi
 free=$(( $(stat -f -c '%a * %S' "$MNT/p2") ))
 [ $DRY = 0 ] || free=$(( free + tmp_left ))   # dry run: they are still there
 
-# the current copy goes to prev/ only if it is verified
-rotate=0
-if cur_ok=$(copy_verified "$D"); then rotate=1; cur=$cur_ok; fi
+# A verified current copy goes to prev/ with its markers. An unverified one is replaced in
+# place when prev/ holds a verified copy; when prev/ does not, it still goes there (without
+# SHA256SUMS: not claimed as verified) so the flash keeps a second kernel.
+rotate=0; prev_sums=0
+if cur_ok=$(copy_verified "$D"); then rotate=1; prev_sums=1; cur=$cur_ok
+elif ! copy_verified "$D/prev" >/dev/null && [ -f "$D/vmlinuz" ] && [ -f "$D/initrd.img" ]; then
+    rotate=1
+    log "neither copy on the flash is verified: the current one ($cur) goes to prev/ unverified"
+fi
 
 need=$(( $(stat -c %s "/boot/vmlinuz-$ver") + $(stat -c %s "/boot/initrd.img-$ver") ))
 if [ $rotate = 1 ]; then
@@ -172,7 +184,7 @@ if [ $rotate = 1 ]; then
         die "not enough space on ${dev}2: free $free, need $(( need + cur_size - old_prev ))"
     fi
 else
-    # unverified current copy: replaced in place, prev/ is kept as it is
+    # unverified current copy, verified prev/: replaced in place, prev/ kept as it is
     log "current copy on the flash not verified ($cur): kept out of prev/"
     if [ "$free" -lt $(( need + 1048576 )) ]; then
         die "not enough space on ${dev}2: free $free, need $need"
@@ -198,11 +210,11 @@ if [ $rotate = 1 ]; then
         || die "copy of the current kernel to prev/ does not match"
     mv "$D/prev/vmlinuz.tmp" "$D/prev/vmlinuz"
     mv "$D/prev/initrd.img.tmp" "$D/prev/initrd.img"
-    (cd "$D/prev" && sha256sum vmlinuz initrd.img > SHA256SUMS.tmp)
     echo "$cur" > "$D/prev/VERSION.tmp"
+    [ $prev_sums = 0 ] || (cd "$D/prev" && sha256sum vmlinuz initrd.img > SHA256SUMS.tmp)
     sync
     mv "$D/prev/VERSION.tmp" "$D/prev/VERSION"
-    mv "$D/prev/SHA256SUMS.tmp" "$D/prev/SHA256SUMS"
+    [ $prev_sums = 0 ] || mv "$D/prev/SHA256SUMS.tmp" "$D/prev/SHA256SUMS"
 fi
 
 # 2. the current copy is about to change: unverified until the final check
@@ -225,7 +237,6 @@ blockdev --flushbufs "${dev}2"
 mount -o ro "${dev}2" "$MNT/p2"
 { cmp -s "/boot/vmlinuz-$ver" "$D/vmlinuz" && cmp -s "/boot/initrd.img-$ver" "$D/initrd.img"; } \
     || die "final check failed: check the flash by hand (previous kernel is in /debian/prev)"
-umount "$MNT/p2"
-mount -o rw "${dev}2" "$MNT/p2"   # if this fails, the next run sees right files and writes the markers
+rw   # if this fails, the next run sees right files and writes the markers
 write_markers "$D"
 log "installed $ver on the flash (previous: $cur)"

@@ -13,7 +13,9 @@ Description: Debian platform support for the Synology DS1812+
  a daemon drives the front-panel microcontroller from the CPU and disk
  temperatures and watches the fans; the network ports get the unit's own MAC
  addresses from the boot flash; each new kernel and initrd is copied to the boot
- flash, where the factory boot loader starts them.
+ flash, where the factory boot loader starts them. ds1812-mtrrfix installs, on
+ request, a boot chain that corrects the BIOS MTRR bug leaving 1-2 GB of RAM
+ uncached.
  .
  Only for the DS1812+ (Atom D2700) booted by its own flash module. Not made or
  supported by Synology.

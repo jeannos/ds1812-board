@@ -14,6 +14,12 @@
 # found by its USB identity (Synology "Diskstation", under 256 MB, 2 partitions) and its
 # content (p1 has EFI/boot/SynoBootLoader.conf): if anything does not match, nothing is
 # written and the hook fails loudly.
+#
+# /debian/VERSION marks the current copy as verified: it is removed before the current
+# files are replaced and written back only once they read back right from the device. A
+# current copy without VERSION (an update that failed half-way) is never copied to prev/,
+# so prev/ keeps the last kernel known good. Temporary files left by a failed run are
+# removed (and counted as free space by --dry-run).
 set -eEuo pipefail
 
 DRY=0
@@ -48,7 +54,13 @@ newest_kernel() {
     [ -n "$best" ] && echo "$best"
 }
 
-cleanup() { mountpoint -q "$MNT/p1" && umount "$MNT/p1"; mountpoint -q "$MNT/p2" && umount "$MNT/p2"; true; }
+cleanup() {
+    # a failed update leaves no temporary file behind (they would count as used space)
+    if [ "$DRY" = 0 ] && mountpoint -q "$MNT/p2" && [ -n "${D:-}" ]; then
+        rm -f "$D"/*.tmp "$D"/prev/*.tmp 2>/dev/null || true
+    fi
+    mountpoint -q "$MNT/p1" && umount "$MNT/p1"; mountpoint -q "$MNT/p2" && umount "$MNT/p2"; true
+}
 trap cleanup EXIT
 
 dev=$(find_flash) || die "boot flash not found (Synology Diskstation USB device): nothing written"
@@ -73,23 +85,43 @@ if [ "$cur" = "$ver" ] \
     exit 0
 fi
 
+# temporary files of a failed earlier run: removed below, so they count as free space
+tmp_left=0
+for f in "$D"/*.tmp "$D"/prev/*.tmp; do
+    if [ -f "$f" ]; then tmp_left=$(( tmp_left + $(stat -c %s "$f") )); fi
+done
+[ $DRY = 1 ] || rm -f "$D"/*.tmp "$D"/prev/*.tmp
+
+# the current copy goes to prev/ only if it was verified (VERSION present)
+rotate=0
+[ -f "$D/VERSION" ] && [ -f "$D/vmlinuz" ] && [ -f "$D/initrd.img" ] && rotate=1
+
 need=$(( $(stat -c %s "/boot/vmlinuz-$ver") + $(stat -c %s "/boot/initrd.img-$ver") ))
-free=$(( $(stat -f -c '%a * %S' "$MNT/p2") ))
-# the copy to prev/ replaces the old prev/ files, so count them as free space
-old_prev=$(( $(stat -c %s "$D/prev/vmlinuz" 2>/dev/null || echo 0) + $(stat -c %s "$D/prev/initrd.img" 2>/dev/null || echo 0) ))
-cur_size=$(( $(stat -c %s "$D/vmlinuz" 2>/dev/null || echo 0) + $(stat -c %s "$D/initrd.img" 2>/dev/null || echo 0) ))
-# worst case during the update: new temp files + current copied to prev
-if [ $(( free + old_prev )) -lt $(( need + cur_size + 1048576 )) ]; then
-    die "not enough space on ${dev}2: free $free, need $(( need + cur_size - old_prev ))"
+free=$(( $(stat -f -c '%a * %S' "$MNT/p2") + tmp_left ))
+if [ $rotate = 1 ]; then
+    # the copy to prev/ replaces the old prev/ files, so count them as free space
+    old_prev=$(( $(stat -c %s "$D/prev/vmlinuz" 2>/dev/null || echo 0) + $(stat -c %s "$D/prev/initrd.img" 2>/dev/null || echo 0) ))
+    cur_size=$(( $(stat -c %s "$D/vmlinuz") + $(stat -c %s "$D/initrd.img") ))
+    # worst case during the update: new temp files + current copied to prev
+    if [ $(( free + old_prev )) -lt $(( need + cur_size + 1048576 )) ]; then
+        die "not enough space on ${dev}2: free $free, need $(( need + cur_size - old_prev ))"
+    fi
+else
+    # unverified current copy: replaced in place, prev/ is kept as it is
+    [ -f "$D/VERSION" ] || log "current copy on the flash not verified ($cur): kept out of prev/"
+    if [ "$free" -lt $(( need + 1048576 )) ]; then
+        die "not enough space on ${dev}2: free $free, need $need"
+    fi
 fi
 
 if [ $DRY = 1 ]; then
-    log "dry run: would move $cur to prev/ and install $ver"
+    if [ $rotate = 1 ]; then log "dry run: would move $cur to prev/ and install $ver"
+    else log "dry run: would install $ver (prev/ kept)"; fi
     exit 0
 fi
 
-# 1. current -> prev (only if it is a different kernel or initrd than the new one)
-if [ -f "$D/vmlinuz" ] && [ -f "$D/initrd.img" ]; then
+# 1. verified current -> prev
+if [ $rotate = 1 ]; then
     mkdir -p "$D/prev"
     rm -f "$D/prev/vmlinuz" "$D/prev/initrd.img" "$D/prev/VERSION"
     cp "$D/vmlinuz" "$D/prev/vmlinuz.tmp"
@@ -102,7 +134,11 @@ if [ -f "$D/vmlinuz" ] && [ -f "$D/initrd.img" ]; then
     echo "$cur" > "$D/prev/VERSION"
 fi
 
-# 2. new kernel to temporary names, verify, then rename into place
+# 2. the current copy is about to change: no longer verified until the final check
+rm -f "$D/VERSION"
+sync
+
+# 3. new kernel to temporary names, verify, then rename into place
 cp "/boot/vmlinuz-$ver" "$D/vmlinuz.tmp"
 cp "/boot/initrd.img-$ver" "$D/initrd.img.tmp"
 sync
@@ -110,12 +146,16 @@ sync
     || die "copy of $ver to the flash does not match: the old kernel is still in place"
 mv "$D/vmlinuz.tmp" "$D/vmlinuz"
 mv "$D/initrd.img.tmp" "$D/initrd.img"
-echo "$ver" > "$D/VERSION"
 sync
-# read back from the device itself, not from the page cache
+# 4. read back from the device itself, not from the page cache; only then mark it verified
 umount "$MNT/p2"
 blockdev --flushbufs "${dev}2"
 mount -o ro "${dev}2" "$MNT/p2"
 { cmp -s "/boot/vmlinuz-$ver" "$D/vmlinuz" && cmp -s "/boot/initrd.img-$ver" "$D/initrd.img"; } \
     || die "final check failed: check the flash by hand (previous kernel is in /debian/prev)"
+umount "$MNT/p2"
+mount -o rw "${dev}2" "$MNT/p2"
+echo "$ver" > "$D/VERSION"
+sync
+[ "$(cat "$D/VERSION")" = "$ver" ] || die "could not write $D/VERSION"
 log "installed $ver on the flash (previous: $cur)"

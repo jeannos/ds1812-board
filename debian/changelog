@@ -1,3 +1,21 @@
+ds1812-board (0.6.0-1~debian13) trixie; urgency=medium
+
+  * ds1812-mtrrfix: installs and manages the boot chain that corrects the
+    BIOS MTRR bug (with 4 GB, 1-2 GB of RAM is left uncachable): the boot
+    loader starts mtrrfix.efi, which writes the textbook MTRR layout only on
+    the exact faulty state, then starts a copy of the loader whose menu has
+    no memmap; in every other case, a copy whose menu keeps memmap. Commands
+    status, install, arm, disarm, permanent, test, update, remove; test mode
+    (one boot, disarmed first) before permanent mode (nothing written at
+    boot). Never run by the package itself.
+  * mtrrfix.efi in /usr/lib/ds1812-board, built from efi/ (gnu-efi,
+    reproducible).
+  * tests/mtrrfix-chain-test.sh (loop copy of a flash image) and
+    tests/qemu-mtrrfix.sh (boots the chain in QEMU on the faulty MTRR state,
+    the box's menu and a part 1 reader's menu).
+
+ -- Jean Lubatti <jean@lubatti.eu>  Wed, 16 Dec 2026 19:38:02 +0100
+
 ds1812-board (0.5.1-1~debian13) trixie; urgency=medium
 
   * ds1812-flash-kernel: a copy is verified when its files match the
